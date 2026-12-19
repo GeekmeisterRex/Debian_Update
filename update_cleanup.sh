@@ -54,6 +54,13 @@
 # Before every apt removal, apt's plan is simulated, and the script stops
 # with nothing removed if it would touch one of them.
 #
+# At the end (also after a dry run), the script lists installed packages that
+# no configured repository offers any more, in any version: for example ones
+# dropped from the distribution after a release upgrade, or installed from a
+# downloaded .deb. They are only listed, never removed. The check uses apt's
+# package lists as of the last "apt-get update", which this script doesn't
+# run; the date of the newest list is shown with the result.
+#
 # Nothing is installed or upgraded, and none of this is recorded for
 # debian_update_system.sh --revert: removals made here can't be undone by it.
 # Steps for Snap and Flatpak are skipped when they aren't installed, and a
@@ -221,6 +228,56 @@ guard_kernel() {
     if [[ -n $hits ]]; then
         die "apt-get $* would remove packages the running kernel ($(uname -r)) needs: $hits. Nothing was changed at this step."
     fi
+}
+
+# --- No longer in any repository ---------------------------------------------
+
+# "name version" for each installed package that no configured repository
+# offers in any version ("apt-cache policy" shows only /var/lib/dpkg/status as
+# its origin). Names are written the way apt writes them: "name" for native
+# and "all" packages, "name:arch" for foreign ones.
+removed_from_repos() {
+    local native
+    native=$(dpkg --print-architecture)
+    dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Architecture}\n' |
+        awk -F'\t' -v native="$native" '$1 == "installed" {
+            print (($3 == native || $3 == "all") ? $2 : $2 ":" $3) }' |
+        { xargs -r apt-cache policy 2>/dev/null || true; } |
+        awk '
+            # "name:" starts each package; "  Installed: <version>" follows.
+            # In the version table, origin lines are indented by 8 spaces
+            # and start with a priority ("        500 http://..."), version
+            # lines by 5 (" *** 1.2-3 500").
+            function flush() { if (name != "" && !repo) print name, inst }
+            /^[^ ]/ { flush(); name = $0; sub(/:$/, "", name); repo = 0; inst = ""; next }
+            /^  Installed: / { inst = $2; next }
+            /^        [0-9]+ / && !/ \/var\/lib\/dpkg\/status$/ { repo = 1 }
+            END { flush() }'
+}
+
+# List removed_from_repos, never removing anything. Without any package lists
+# (e.g. after "apt-get clean" in a container image, or before the first
+# "apt-get update") every package would look removed, so say so instead.
+report_removed_from_repos() {
+    local lists newest found=()
+    step "Installed packages no longer available from any repository"
+    shopt -s nullglob
+    lists=(/var/lib/apt/lists/*_Packages*)
+    shopt -u nullglob
+    if (( ${#lists[@]} == 0 )); then
+        echo "Can't check: apt has no package lists. Run 'sudo apt-get update' first."
+        return 0
+    fi
+    newest=$(stat -c '%Y' -- "${lists[@]}" | sort -n | tail -n 1)
+    mapfile -t found < <(removed_from_repos)
+    if (( ${#found[@]} == 0 )); then
+        echo "None: every installed package is still offered by a configured repository."
+    else
+        echo "${#found[@]} package(s); these were not removed:"
+        printf '  %s\n' "${found[@]}"
+        echo "Remove any you no longer need with: sudo apt-get remove <package>"
+    fi
+    echo "(Checked against apt's package lists, newest dated $(date -d "@$newest" '+%Y-%m-%d %H:%M'). Run 'sudo apt-get update' first for an up-to-date check.)"
 }
 
 # --- What would be removed ---------------------------------------------------
@@ -399,6 +456,7 @@ if $HAVE_FLATPAK; then
 fi
 
 if $DRY_RUN; then
+    report_removed_from_repos
     echo
     echo "Dry run: nothing was removed."
     exit 0
@@ -468,7 +526,12 @@ if $HAVE_FLATPAK; then
     flatpak uninstall --system -y --unused --noninteractive || warn "removing unused Flatpak runtimes failed"
 fi
 
-step "Done"
 FREE_AFTER=$(free_kib)
 freed=$(( (FREE_AFTER - FREE_BEFORE) / 1024 ))
+
+# Listed last, after the removals, so it only shows packages that are still
+# installed. Informational only: nothing here is removed.
+report_removed_from_repos
+
+step "Done"
 echo "Freed about $(( freed > 0 ? freed : 0 )) MB on /."

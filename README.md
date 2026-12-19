@@ -247,6 +247,15 @@ packages it keeps, and why: because the running kernel needs them, or
 because another installed package still refers to them. It ends by showing
 roughly how much space it freed on `/`.
 
+At the end (and after `--dry-run`) it lists installed packages that no
+configured repository offers any more, in any version: for example packages
+dropped from the distribution after a release upgrade, packages from a PPA or
+repository that was since removed, or packages installed from a downloaded
+`.deb`. These are only listed, never removed; remove any you don't need with
+`sudo apt-get remove <package>`. The check uses apt's package lists as of the
+last `apt-get update`, which the cleanup doesn't run, so run that first for an
+up-to-date result. Without any package lists it says it can't check.
+
 Its removals aren't recorded, so `debian_update_system.sh --revert` can't undo
 them. Removing disabled Snap revisions also means `snap revert`, and the Snap
 part of `debian_update_system.sh --revert`, have no older revision to go back
