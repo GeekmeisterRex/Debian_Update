@@ -11,6 +11,7 @@
 #   sudo ./debian_update_system.sh --reboot            # also reboot automatically if required
 #   sudo ./debian_update_system.sh --yes               # answer yes to every prompt (for cron)
 #   sudo ./debian_update_system.sh --purge-configs     # also purge leftover config files
+#   sudo ./debian_update_system.sh --no-backup         # update without backups (can't be reverted)
 #   ./debian_update_system.sh --list                   # list recorded runs
 #   ./debian_update_system.sh --show [ID]              # show what a run changed (default: latest)
 #   sudo ./debian_update_system.sh --revert [ID]       # undo a run's changes (default: latest)
@@ -20,13 +21,21 @@
 # Short forms: -r (--reboot), -y (--yes), -l (--list), -h (--help). Options
 # can be combined in any order, and the run ID can come before or after them
 # (e.g. "--revert --yes 20261028-203803"). Run IDs are shown by --list.
-# --purge-configs only applies to an update.
+# --purge-configs and --no-backup only apply to an update.
 #
 # --yes answers yes to every confirmation prompt: the package-repair prompt and
 # the backup-problem prompt of an update, the "Proceed?" prompt of --revert,
-# and the "Delete them?" prompt of --expunge-backups. Use it for unattended runs (e.g. cron); without it, a prompt that
-# gets no answer counts as "no".
+# and the "Delete them?" prompt of --expunge-backups. Use it for unattended
+# runs (e.g. cron); without it, a prompt that gets no answer counts as "no".
 # --list and --show only read the run records, so they don't need sudo.
+#
+# --no-backup skips all backups during an update: no packages are saved, no
+# config files are archived, there is no free-space check, and dpkg-repack is
+# not installed. The update is faster and uses no extra disk space, but the
+# packages it upgrades or removes can't be put back with --revert. The run is still recorded,
+# so --list and --show work for it (--list shows its backups as "none").
+# Because runs must be reverted newest first, older runs can't be reverted
+# either once a --no-backup run has changed packages.
 #
 # --expunge-backups deletes the saved packages (debs/) and config archives of
 # every recorded run, to free disk space, after showing how much it will free
@@ -97,6 +106,7 @@
 #   manual-before.txt        packages that were marked as manually installed
 #   snap-*.tsv, flatpak-*.tsv  Snap revisions / Flatpak commits before and after
 #   debs/                    saved .debs, listed in debs/index.tsv
+#   no-backup                present (instead of debs/) if run with --no-backup
 #   config-*.tar.gz          config files of packages that were removed/purged
 #                            (debs/ and these are deleted once the run is
 #                            older than the last 5 runs with backups)
@@ -132,12 +142,14 @@ MODE=update
 AUTO_REBOOT=false
 ASSUME_YES=false
 PURGE_CONFIGS=false
+NO_BACKUP=false
 RUN_ID=
 while (( $# > 0 )); do
     case "$1" in
         -r|--reboot) AUTO_REBOOT=true ;;
         -y|--yes) ASSUME_YES=true ;;
         --purge-configs) PURGE_CONFIGS=true ;;
+        --no-backup) NO_BACKUP=true ;;
         -l|--list) MODE=list ;;
         --expunge-backups) MODE=expunge ;;
         --show|--revert) MODE=${1#--} ;;
@@ -171,6 +183,10 @@ if [[ -n $RUN_ID && $MODE != show && $MODE != revert ]]; then
 fi
 if $PURGE_CONFIGS && [[ $MODE != update ]]; then
     echo "--purge-configs only applies to an update." >&2
+    exit 1
+fi
+if $NO_BACKUP && [[ $MODE != update ]]; then
+    echo "--no-backup only applies to an update." >&2
     exit 1
 fi
 
@@ -363,6 +379,9 @@ save_deb() {
 # unpacked straight back into place with "tar -C /".
 backup_conffiles() {
     local paths=() path
+    if $NO_BACKUP; then
+        return 0
+    fi
     while read -r path; do
         if [[ -e /$path ]]; then
             paths+=("$path")
@@ -390,6 +409,9 @@ backup_conffiles() {
 backup_packages_for() {
     local sim name line pkg ver arch need avail changed=() removed=()
     BACKUP_FAILED=()
+    if $NO_BACKUP; then
+        return 0
+    fi
     # If the simulation fails, the real command will fail the same way and
     # report the error itself, so there is nothing to back up here.
     sim=$(apt-get -s "${APT_OPTS[@]}" "$@" 2>/dev/null) || return 0
@@ -604,7 +626,8 @@ run_update() {
     # installed before the "before" snapshot is taken, so it counts as part of
     # the system rather than a change a revert would remove again. If packages
     # are broken this usually fails; the repair step below tries again.
-    if ! command -v dpkg-repack >/dev/null 2>&1; then
+    # Not needed with --no-backup.
+    if ! $NO_BACKUP && ! command -v dpkg-repack >/dev/null 2>&1; then
         step "Installing dpkg-repack (used to back up packages for --revert)"
         apt-get "${APT_OPTS[@]}" install dpkg-repack ||
             warn "dpkg-repack could not be installed; some packages may not be backed up"
@@ -627,11 +650,17 @@ run_update() {
     # debs/ holds repacked packages, which include your edited config files
     # (which can hold passwords or keys), so only root may open it. Runs made
     # by older versions of this script are locked down the same way.
+    # A --no-backup run gets no debs/ folder, just a "no-backup" marker file,
+    # which --list and --revert use to explain why it has no backups.
     mkdir "$RUN_DIR"
-    mkdir -m 700 "$DEB_DIR"
+    if $NO_BACKUP; then
+        : > "$RUN_DIR/no-backup"
+    else
+        mkdir -m 700 "$DEB_DIR"
+        : > "$DEB_DIR/index.tsv"
+    fi
     find "$RUNS_DIR" -mindepth 2 -maxdepth 2 \( -name debs -type d -exec chmod 700 {} + \) -o \
         \( -name 'config-*.tar.gz' -exec chmod 600 {} + \)
-    : > "$DEB_DIR/index.tsv"
     # From here on, everything printed also goes to the run's log file.
     start_log "$RUN_DIR/update.log"
 
@@ -659,6 +688,10 @@ run_update() {
     # "dpkg --configure -a" first finishes interrupted installs (it doesn't
     # change any versions); --fix-broken then fixes dependencies, which can
     # install or remove packages, so that part is backed up first.
+    if $NO_BACKUP; then
+        warn "--no-backup: nothing will be backed up, so this run can't be reverted"
+    fi
+
     if $repair_needed; then
         step "Repairing interrupted package installs"
         dpkg --configure -a
@@ -668,7 +701,7 @@ run_update() {
         # On a broken system the earlier dpkg-repack install usually fails, so
         # try again now that apt works. This one is recorded as part of the
         # run, so reverting the run removes it again.
-        if ! command -v dpkg-repack >/dev/null 2>&1; then
+        if ! $NO_BACKUP && ! command -v dpkg-repack >/dev/null 2>&1; then
             apt-get "${APT_OPTS[@]}" install dpkg-repack ||
                 warn "dpkg-repack could not be installed; some packages may not be backed up"
         fi
@@ -677,8 +710,10 @@ run_update() {
     step "Refreshing package lists"
     apt-get "${APT_LOCK[@]}" update
 
-    step "Backing up the packages that will be upgraded"
-    backup_packages_for full-upgrade
+    if ! $NO_BACKUP; then
+        step "Backing up the packages that will be upgraded"
+        backup_packages_for full-upgrade
+    fi
 
     step "Upgrading installed packages (including dependency changes)"
     apt-get "${APT_OPTS[@]}" full-upgrade
@@ -793,7 +828,13 @@ list_runs() {
             read -r changed installed removed < <(awk -F'\t' '{ n[$1]++ }
                 END { print n["changed"] + 0, n["installed"] + 0, n["removed"] + 0 }' "$RUNS_DIR/$id/changes.tsv")
         fi
-        if [[ -d $RUNS_DIR/$id/debs ]]; then backups=kept; else backups=deleted; fi
+        if [[ -d $RUNS_DIR/$id/debs ]]; then
+            backups=kept
+        elif [[ -e $RUNS_DIR/$id/no-backup ]]; then
+            backups=none
+        else
+            backups=deleted
+        fi
         printf '%-17s  %-18s  %7s  %9s  %7s  %s\n' "$id" "$(run_status "$id")" "$changed" "$installed" "$removed" "$backups"
     done < <(all_runs)
 }
@@ -947,14 +988,17 @@ revert_run() {
 
     # All or nothing: a half-reverted system, with some packages at old
     # versions and others at new ones, could have broken dependencies.
-    # A backup can be missing for two reasons, told apart by whether the run
-    # still has its debs/ folder: the run is older than the last KEEP_BACKUPS
-    # runs and its backups were pruned, or save_deb couldn't save that package
-    # during the update (it printed a warning, which is in update.log).
+    # A backup can be missing for three reasons: the run was made with
+    # --no-backup (it has a "no-backup" marker and no debs/ folder), its
+    # backups were deleted (pruned, or by --expunge-backups; no debs/ folder),
+    # or save_deb couldn't save that package during the update (it printed a
+    # warning, which is in update.log).
     if (( ${#missing[@]} > 0 )); then
         echo "No backup is available for these packages, so run $RUN_ID can't be reverted:" >&2
         printf '  %s\n' "${missing[@]}" >&2
-        if [[ ! -d $dir/debs ]]; then
+        if [[ -e $dir/no-backup ]]; then
+            die "This run was made with --no-backup, so nothing was saved to restore."
+        elif [[ ! -d $dir/debs ]]; then
             die "This run's backups were deleted: only the last $KEEP_BACKUPS runs keep them, and --expunge-backups deletes them all."
         else
             die "They couldn't be saved during the update; see the warnings in $dir/update.log"

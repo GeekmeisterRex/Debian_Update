@@ -13,7 +13,8 @@ afterwards.
   work without sudo.
 - Free disk space for the backups: a few hundred MB per run is typical
   (177 packages took about 250 MB in testing).
-- `dpkg-repack` is installed automatically on the first run.
+- `dpkg-repack` is installed automatically on the first run (unless you use
+  `--no-backup`).
 
 ## Usage
 
@@ -22,6 +23,7 @@ sudo ./debian_update_system.sh                      # update, upgrade, clean up
 sudo ./debian_update_system.sh --reboot             # also reboot automatically if required
 sudo ./debian_update_system.sh --yes                # answer yes to every prompt (for cron)
 sudo ./debian_update_system.sh --purge-configs      # also purge leftover config files
+sudo ./debian_update_system.sh --no-backup          # update without backups (can't be reverted)
 ./debian_update_system.sh --list                    # list recorded runs
 ./debian_update_system.sh --show [ID]               # show what a run changed (default: latest)
 sudo ./debian_update_system.sh --revert [ID]        # undo a run's changes (default: latest)
@@ -64,6 +66,16 @@ that a revert can't bring back.
 
 If a package can't be backed up, or there isn't enough free disk space for the
 backups, the script asks before upgrading without them.
+
+### Updating without backups
+
+`--no-backup` skips all backups: no packages are saved, no config files are
+archived, there is no free-space check, and `dpkg-repack` isn't installed. The
+update is faster and needs no extra disk space, but the packages it upgrades
+or removes can't be put back with `--revert`. The run is still recorded, so
+`--list` and `--show` work for it, and `--list` shows its backups as `none`.
+Because runs must be reverted newest first, older runs can't be reverted
+either once a `--no-backup` run has changed packages.
 
 ## Reverting
 
@@ -126,6 +138,7 @@ start in the same second). Each folder holds:
 | `manual-before.txt` | packages marked as manually installed |
 | `snap-*.tsv`, `flatpak-*.tsv` | Snap revisions / Flatpak commits before and after |
 | `debs/` | saved `.deb` files, listed in `debs/index.tsv` |
+| `no-backup` | present instead of `debs/` if the run used `--no-backup` |
 | `config-*.tar.gz` | config files of removed or purged packages |
 | `status` | `running`, `completed`, `failed`, `interrupted`, `reverted` or `partially-reverted` |
 | `started`, `finished`, `reverted`, `kernel` | timestamps and the kernel at start |
