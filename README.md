@@ -181,8 +181,15 @@ sudo DEBIAN_UPDATE_STATE_DIR=/tmp/update-test ./debian_update_system.sh
 `update_cleanup.sh` cleans up without updating anything:
 
 1. apt packages that were installed as dependencies and are no longer needed
-   (`apt-get autoremove`), including old kernels; apt never removes the
-   running one. Their config files and data are kept.
+   (the ones `apt-get autoremove` would remove), including old kernels; apt
+   never removes the running one. Their config files and data are kept.
+   Each one is double-checked first: it is only removed if no other installed
+   package that stays installed still refers to it, by name or through a
+   virtual package it provides, in any Depends, Pre-Depends, Recommends or
+   Suggests field (each alternative of `a | b` counts). Packages that are
+   still referred to are kept and listed with the package that refers to
+   them. Exactly the checked packages are then removed; if apt would remove
+   anything else along with them, the script stops before removing anything.
 2. Downloaded `.deb` files in apt's cache that can no longer be downloaded
    (`apt-get autoclean`).
 3. With `--purge-configs`: config files left behind by packages removed

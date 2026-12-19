@@ -19,8 +19,17 @@
 #
 # What it removes, in order:
 #   1. apt packages that were installed as dependencies and are no longer
-#      needed by anything ("apt-get autoremove"). This includes old kernels;
-#      apt never removes the running one. Config files and data are kept.
+#      needed by anything: the ones "apt-get autoremove" would remove. This
+#      includes old kernels; apt never removes the running one. Config files
+#      and data are kept.
+#      Each of them is double-checked first: a package is only removed if no
+#      other installed package (that stays installed) still refers to it, by
+#      name or through a virtual package it provides, in any Depends,
+#      Pre-Depends, Recommends or Suggests field, including as one of several
+#      alternatives ("a | b"). Packages that are still referred to are kept and
+#      listed with the package that refers to them. Exactly the checked
+#      packages are then removed; if apt would remove anything else, the
+#      script stops before removing anything.
 #   2. Downloaded .deb files in apt's cache that can no longer be downloaded
 #      ("apt-get autoclean"), i.e. expired versions.
 #   3. With --purge-configs: config files left behind by packages removed
@@ -144,6 +153,88 @@ autoremove_list() {
         awk '/^Remv / { print $2 }'
 }
 
+# Check that the candidate packages given as arguments (as apt names them:
+# "name" or "name:arch") are no longer referred to by any installed package
+# that is staying. Prints one line per candidate:
+#   remove<TAB>name
+#   keep<TAB>name<TAB>package that still refers to it
+# A reference is any Depends, Pre-Depends, Recommends or Suggests entry naming
+# the package, or a virtual package it provides; each alternative of "a | b"
+# counts. Keeping one candidate can make it refer to another, so the check is
+# repeated until nothing changes. Packages are matched by name, whatever
+# their architecture, which errs on the side of keeping them.
+check_references() {
+    dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Depends}, ${Pre-Depends}, ${Recommends}, ${Suggests}\t${Provides}\n' |
+        awk -F'\t' -v list="$(printf '%s\n' "$@")" '
+        # A relation entry such as " libfoo:any (>= 1.2) " -> "libfoo".
+        function clean(s) {
+            gsub(/\([^)]*\)|\[[^]]*\]|<[^>]*>/, "", s)
+            gsub(/^[ \t]+|[ \t]+$/, "", s)
+            sub(/:.*/, "", s)
+            return s
+        }
+        # Every package name in a relation field, space-separated.
+        function names(s,   a, n, i, b, m, j, t, out) {
+            out = ""
+            n = split(s, a, ",")
+            for (i = 1; i <= n; i++) {
+                m = split(a[i], b, "|")
+                for (j = 1; j <= m; j++) {
+                    t = clean(b[j])
+                    if (t != "") out = out " " t
+                }
+            }
+            return out
+        }
+        BEGIN {
+            n = split(list, c, "\n")
+            for (i = 1; i <= n; i++) {
+                if (c[i] == "") continue
+                base = c[i]; sub(/:.*/, "", base)
+                full[base] = c[i]
+                going[base] = 1
+            }
+        }
+        # Every package dpkg knows that is (at least partly) installed.
+        $1 != "not-installed" && $1 != "config-files" {
+            pkg[++np] = $2
+            refs[np] = names($3)
+            m = split($4, pv, ",")
+            for (j = 1; j <= m; j++) {
+                t = clean(pv[j])
+                if (t != "") providers[t] = providers[t] " " $2
+            }
+        }
+        END {
+            do {
+                changed = 0
+                for (i = 1; i <= np; i++) {
+                    x = pkg[i]
+                    if (going[x]) continue
+                    k = split(refs[i], r, " ")
+                    for (j = 1; j <= k; j++) {
+                        t = r[j]
+                        if (t != x && going[t]) {
+                            going[t] = 0; why[t] = x; changed = 1
+                        }
+                        if (t in providers) {
+                            q = split(providers[t], pr, " ")
+                            for (z = 1; z <= q; z++) {
+                                if (pr[z] != x && going[pr[z]]) {
+                                    going[pr[z]] = 0; why[pr[z]] = x " (through " t ")"; changed = 1
+                                }
+                            }
+                        }
+                    }
+                }
+            } while (changed)
+            for (b in full) {
+                if (going[b]) print "remove\t" full[b]
+                else print "keep\t" full[b] "\t" why[b]
+            }
+        }' | LC_ALL=C sort -t $'\t' -k2,2
+}
+
 # Packages removed earlier whose config files are still there ("rc").
 rc_list() {
     dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\n' |
@@ -158,7 +249,18 @@ snap_disabled_list() {
     fi
 }
 
-mapfile -t AUTOREMOVE < <(autoremove_list)
+mapfile -t CANDIDATES < <(autoremove_list)
+AUTOREMOVE=()
+KEPT=()
+if (( ${#CANDIDATES[@]} > 0 )); then
+    while IFS=$'\t' read -r verdict name why; do
+        if [[ $verdict == remove ]]; then
+            AUTOREMOVE+=("$name")
+        else
+            KEPT+=("$name (still referred to by $why)")
+        fi
+    done < <(check_references "${CANDIDATES[@]}")
+fi
 RC=()
 if $PURGE_CONFIGS; then
     mapfile -t RC < <(rc_list)
@@ -171,6 +273,10 @@ if (( ${#AUTOREMOVE[@]} > 0 )); then
     printf '  %s\n' "${AUTOREMOVE[@]}"
 else
     echo "apt packages no longer needed: none"
+fi
+if (( ${#KEPT[@]} > 0 )); then
+    echo "Kept because another installed package still refers to them (${#KEPT[@]}):"
+    printf '  %s\n' "${KEPT[@]}"
 fi
 echo "Obsolete .deb files in apt's cache: removed if there are any"
 if $PURGE_CONFIGS; then
@@ -212,8 +318,22 @@ trap '' HUP
 
 # --- Cleanup -----------------------------------------------------------------
 
-step "Removing apt packages that are no longer needed"
-apt-get "${APT_OPTS[@]}" autoremove
+if (( ${#AUTOREMOVE[@]} > 0 )); then
+    # Remove exactly the checked packages. If apt would remove anything else
+    # with them (it shouldn't: nothing refers to them), stop and leave the
+    # system as it is.
+    step "Removing apt packages that are no longer needed"
+    mapfile -t EXTRA < <(
+        { apt-get -s "${APT_OPTS[@]}" remove "${AUTOREMOVE[@]}" 2>/dev/null || echo "Remv (simulation failed)"; } |
+            awk '/^Remv / { print $2 }' | LC_ALL=C sort |
+            LC_ALL=C comm -23 - <(printf '%s\n' "${AUTOREMOVE[@]}" | LC_ALL=C sort))
+    if (( ${#EXTRA[@]} > 0 )); then
+        echo "apt would also remove:" >&2
+        printf '  %s\n' "${EXTRA[@]}" >&2
+        die "Stopped: removing these packages would take others with them. Nothing was removed."
+    fi
+    apt-get "${APT_OPTS[@]}" remove "${AUTOREMOVE[@]}"
+fi
 
 step "Removing obsolete .deb files from apt's cache"
 apt-get "${APT_LOCK[@]}" autoclean
