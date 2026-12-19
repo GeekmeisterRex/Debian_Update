@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 #
-# debian_update_system.sh - Fully update a Debian-based system, remove unused packages,
-# and record each run so its package changes can be reverted afterwards.
+# debian_update_system.sh - Fully update a Debian-based system, remove unused
+# packages, and record each run so its package changes can be reverted
+# afterwards.
 #
 # Works on Debian, Ubuntu, Raspberry Pi OS, Linux Mint, Pop!_OS, etc.
 #
 # Usage:
 #   sudo ./debian_update_system.sh                  # update, upgrade, clean up
 #   sudo ./debian_update_system.sh --reboot         # also reboot automatically if required
-#   sudo ./debian_update_system.sh --yes            # don't ask before repairing packages
+#   sudo ./debian_update_system.sh --yes            # answer yes to every prompt (for cron)
 #   sudo ./debian_update_system.sh --purge-configs  # also purge leftover config files
 #   ./debian_update_system.sh --list                # list recorded runs
 #   ./debian_update_system.sh --show [ID]           # show what a run changed (default: latest)
@@ -58,11 +59,14 @@
 # each affected package, plus the config files of packages being removed.
 # A revert reinstalls those saved .debs and removes what the run added.
 #
-# Runs are recorded in /var/lib/update-system; package backups are kept for
-# the last 5 runs (see KEEP_BACKUPS).
+# Runs are recorded in /var/lib/debian-update-system; package backups are
+# kept for the last 5 runs (see KEEP_BACKUPS). Records made by older versions
+# of this script in /var/lib/update-system are moved there on the next update
+# or revert.
 #
-# Each run gets its own folder, /var/lib/update-system/runs/<YYYYmmdd-HHMMSS>/
-# (the run ID is the start time, plus -2, -3, ... if needed to keep it unique):
+# Each run gets its own folder, /var/lib/debian-update-system/runs/<RUN_ID>/,
+# where the run ID is the start time as YYYYmmdd-HHMMSS
+# (plus -2, -3, ... if needed to keep it unique):
 #   before.tsv, after.tsv    installed packages ("name:arch<TAB>version")
 #   changes.tsv              what differs between the two (see diff_states)
 #   manual-before.txt        packages that were marked as manually installed
@@ -70,23 +74,25 @@
 #   debs/                    saved .debs, listed in debs/index.tsv (removed
 #                            once the run is older than the last 5 runs)
 #   config-*.tar.gz          config files of packages that were removed/purged
-#
-# debs/ and config-*.tar.gz can hold your edited config files (which may
-# contain passwords or keys), so only root can read them.
 #   status                   running, completed, failed, interrupted,
 #                            reverted or partially-reverted
 #   started, finished, reverted, kernel   timestamps and the kernel at start
 #   update.log, revert.log   full output of the update and of any revert
 #
+# debs/ and config-*.tar.gz can hold your edited config files (which may
+# contain passwords or keys), so only root can read them.
+#
 # --help prints this whole comment block.
 #
 set -euo pipefail
 
-# UPDATE_SYSTEM_STATE_DIR can point the run records somewhere else (handy for
-# testing). Only the newest KEEP_BACKUPS runs keep their debs/ folder, since
-# saved packages can take hundreds of MB; older runs keep their records only.
-STATE_DIR=${UPDATE_SYSTEM_STATE_DIR:-/var/lib/update-system}
-RUNS_DIR=$STATE_DIR/runs
+# DEBIAN_UPDATE_STATE_DIR can point the run records somewhere else (handy for
+# testing); UPDATE_SYSTEM_STATE_DIR, its name in older versions, still works.
+# Only the newest KEEP_BACKUPS runs keep their debs/ folder, since saved
+# packages can take hundreds of MB; older runs keep their records only.
+DEFAULT_STATE_DIR=/var/lib/debian-update-system
+OLD_STATE_DIR=/var/lib/update-system
+STATE_DIR=${DEBIAN_UPDATE_STATE_DIR:-${UPDATE_SYSTEM_STATE_DIR:-$DEFAULT_STATE_DIR}}
 KEEP_BACKUPS=5
 
 # --- Options -----------------------------------------------------------------
@@ -151,6 +157,26 @@ if ! command -v apt-get >/dev/null 2>&1; then
     exit 1
 fi
 
+# Run records made by older versions of this script, which kept them in
+# /var/lib/update-system. An update or revert (as root) moves them to the
+# current place; until then, --list and --show read them where they are.
+if [[ $STATE_DIR == "$DEFAULT_STATE_DIR" && -d $OLD_STATE_DIR && ! -e $STATE_DIR ]]; then
+    if [[ $MODE == update || $MODE == revert ]]; then
+        mv -- "$OLD_STATE_DIR" "$STATE_DIR"
+        echo "Moved the run records from $OLD_STATE_DIR to $STATE_DIR."
+    else
+        STATE_DIR=$OLD_STATE_DIR
+    fi
+fi
+RUNS_DIR=$STATE_DIR/runs
+
+# Run IDs are also folder names, so accept only the form the script creates
+# (this keeps an ID like "../.." from pointing outside the run records).
+if [[ -n $RUN_ID && ! $RUN_ID =~ ^[0-9]{8}-[0-9]{6}(-[0-9]+)?$ ]]; then
+    echo "Not a run ID: $RUN_ID (run IDs look like 20261028-203803; see --list)" >&2
+    exit 1
+fi
+
 # Options for every apt-get call. apt and dpkg must never stop to ask
 # questions (the script asks its own, through confirm), so answer yes and keep
 # existing config files on conflicts: --force-confdef takes the package's
@@ -186,7 +212,8 @@ die() {
 # Ask a yes/no question; --yes answers yes without asking. Anything other than
 # y/yes counts as no, including no answer at all (e.g. when run from cron or a
 # pipe without --yes), so nothing changes unless someone agreed to it.
-# Used before package repair (run_update) and before a revert (revert_run).
+# Used before package repair and when backups fail or won't fit (run_update),
+# and before a revert (revert_run).
 # bash only shows the prompt text when input comes from a terminal.
 confirm() {
     local ans
@@ -343,8 +370,8 @@ backup_packages_for() {
     # itself. Running out of space halfway would leave the backups incomplete
     # (and could make the upgrade itself fail).
     if (( ${#changed[@]} > 0 )); then
-        need=$(dpkg-query -W -f='${Installed-Size}\n' "${changed[@]%%:*}" 2>/dev/null |
-            awk '{ s += $1 } END { print int(s / 2) + 262144 }') || need=262144
+        need=$( { dpkg-query -W -f='${Installed-Size}\n' "${changed[@]%%:*}" 2>/dev/null || true; } |
+            awk '{ s += $1 } END { print int(s / 2) + 262144 }')
         avail=$(df -Pk -- "$DEB_DIR" | awk 'NR == 2 { print $4 }')
         if (( avail < need )); then
             warn "backing up ${#changed[@]} package(s) needs about $(( need / 1024 )) MB free in $STATE_DIR, but only $(( avail / 1024 )) MB is free"
@@ -745,7 +772,10 @@ show_run() {
     echo "Finished: $(cat "$dir/finished" 2>/dev/null || echo -)"
     echo "Kernel:   $(cat "$dir/kernel" 2>/dev/null) (when the run started)"
     echo
-    if [[ ! -s $dir/changes.tsv ]]; then
+    if [[ ! -f $dir/changes.tsv ]]; then
+        echo "Package changes not recorded yet: the run is still going, or was"
+        echo "interrupted (--revert records an interrupted run, then undoes it)."
+    elif [[ ! -s $dir/changes.tsv ]]; then
         echo "No package changes."
     else
         while IFS=$'\t' read -r kind key old new; do
@@ -787,13 +817,14 @@ revert_run() {
     NATIVE_ARCH=$(dpkg --print-architecture)
     KERNEL_SUMS_BEFORE=$(kernel_image_sums)
 
-    # A "running" run has no after-state yet. This script holds the lock, so
-    # the run is not still going: it was killed (e.g. with kill -9, or by a
-    # power cut) before finish_run could record it. Record it now, from what
-    # is installed at this moment, so it can be reverted like any other run.
+    # A "running" run has no after-state yet (nor one with no status, killed
+    # right as it started). This script holds the lock, so the run is not
+    # still going: it was killed (e.g. with kill -9, or by a power cut) before
+    # finish_run could record it. Record it now, from what is installed at
+    # this moment, so it can be reverted like any other run.
     case "$(run_status "$RUN_ID")" in
         reverted) die "Run $RUN_ID has already been reverted." ;;
-        running)
+        running|unknown)
             [[ -f $dir/before.tsv ]] || die "Run $RUN_ID was interrupted before it recorded anything; there is nothing to revert."
             warn "run $RUN_ID was interrupted before it finished; recording what it changed now"
             if [[ -n $(dpkg --audit 2>/dev/null) ]]; then
@@ -892,6 +923,9 @@ revert_run() {
     confirm "Proceed?" || die "Cancelled; nothing was changed."
     # Start logging only after confirmation, so a cancelled revert leaves no log.
     start_log "$dir/revert.log"
+    # If a step below fails, set -e stops the script with some packages
+    # possibly already changed; mark the run so --revert can be run again.
+    trap 'echo partially-reverted > "$dir/status"; release_lock' EXIT
 
     # Config files go back first. When the packages are then reinstalled,
     # --force-confold keeps these restored (possibly edited) files instead of
@@ -980,6 +1014,7 @@ revert_run() {
         fi
     done < "$dir/changes.tsv"
 
+    trap release_lock EXIT
     if (( ${#wrong[@]} > 0 )); then
         echo partially-reverted > "$dir/status"
         warn "these packages are not back to their earlier state:"
