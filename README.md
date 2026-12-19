@@ -7,7 +7,8 @@ Mint, Pop!_OS, ...):
   are no longer needed, and records each run so its package changes can be
   reverted afterwards. Most of this README is about it.
 - `update_cleanup.sh` only removes unused and expired packages, Snap revisions
-  and Flatpak runtimes, without updating anything. See
+  and Flatpak runtimes, without updating anything, and lists installed
+  packages that are no longer in any repository. See
   [update_cleanup.sh](#update_cleanupsh) at the end.
 
 ## Requirements

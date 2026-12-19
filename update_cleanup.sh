@@ -203,7 +203,8 @@ kernel_protected_packages() {
         done
         if (( ${#paths[@]} > 0 )); then
             # "pkg1, pkg2:arch: /path"; "diversion by ..." lines are skipped.
-            { dpkg -S -- "${paths[@]}" 2>/dev/null || true; } |
+            # LC_ALL=C: the "diversion by" lines are translated otherwise.
+            { LC_ALL=C dpkg -S -- "${paths[@]}" 2>/dev/null || true; } |
                 awk '!/^diversion / {
                     sub(/: \/.*/, ""); n = split($0, a, ", ")
                     for (i = 1; i <= n; i++) { sub(/:.*/, "", a[i]); print a[i] }
@@ -242,16 +243,19 @@ removed_from_repos() {
     dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Architecture}\n' |
         awk -F'\t' -v native="$native" '$1 == "installed" {
             print (($3 == native || $3 == "all") ? $2 : $2 ":" $3) }' |
-        { xargs -r apt-cache policy 2>/dev/null || true; } |
+        { LC_ALL=C xargs -r apt-cache policy 2>/dev/null || true; } |
         awk '
-            # "name:" starts each package; "  Installed: <version>" follows.
-            # In the version table, origin lines are indented by 8 spaces
-            # and start with a priority ("        500 http://..."), version
-            # lines by 5 (" *** 1.2-3 500").
+            # "name:" starts each package; "  Installed: <version>" follows
+            # (LC_ALL=C above keeps these words untranslated). In the
+            # version table, version lines are indented by 5 characters
+            # (" *** 1.2-3 500" or "     1.2-3 500") and origin lines by 6
+            # or more, followed by a priority that is right-aligned and can
+            # be negative or have 4 digits ("        500 http://...",
+            # "       1001 http://...", "         -1 http://...").
             function flush() { if (name != "" && !repo) print name, inst }
             /^[^ ]/ { flush(); name = $0; sub(/:$/, "", name); repo = 0; inst = ""; next }
             /^  Installed: / { inst = $2; next }
-            /^        [0-9]+ / && !/ \/var\/lib\/dpkg\/status$/ { repo = 1 }
+            /^      +-?[0-9]+ / && !/ \/var\/lib\/dpkg\/status$/ { repo = 1 }
             END { flush() }'
 }
 
