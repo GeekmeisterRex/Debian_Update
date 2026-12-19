@@ -31,14 +31,14 @@ sudo ./debian_update_system.sh --yes                # answer yes to every prompt
 sudo ./debian_update_system.sh --purge-configs      # also purge leftover config files
 sudo ./debian_update_system.sh --no-backup          # update without backups (can't be reverted)
 ./debian_update_system.sh --list                    # list recorded runs
-./debian_update_system.sh --show [ID]               # show what a run changed (default: latest)
-sudo ./debian_update_system.sh --revert [ID]        # undo a run's changes (default: latest)
+./debian_update_system.sh --show [ID]               # show what a run changed (default: latest run)
+sudo ./debian_update_system.sh --revert [ID]        # undo a run (default: latest not yet reverted)
 sudo ./debian_update_system.sh --expunge-backups    # delete the backups of all runs
 ./debian_update_system.sh --help                    # full documentation
 ```
 
 Short forms: `-r` (`--reboot`), `-y` (`--yes`), `-l` (`--list`), `-h`
-(`--help`). Options can be combined in any order, and a run ID (as shown by
+(`--help`); the other options have none. Options can be combined in any order, and a run ID (as shown by
 `--list`, e.g. `20261028-203803`) can come before or after them. Anything that
 isn't in that form is rejected as a run ID.
 
@@ -231,11 +231,12 @@ sudo DEBIAN_UPDATE_STATE_DIR=/tmp/update-test ./debian_update_system.sh
 sudo ./update_cleanup.sh                  # show what will be removed, ask, remove it
 sudo ./update_cleanup.sh --yes            # don't ask (for cron)
 sudo ./update_cleanup.sh --purge-configs  # also purge leftover config files
-./update_cleanup.sh --dry-run             # only show what would be removed (no sudo needed)
+./update_cleanup.sh --dry-run             # only show what would be removed, and the list (no sudo needed)
 ./update_cleanup.sh --help                # full documentation
 ```
 
-Short forms: `-y` (`--yes`), `-n` (`--dry-run`), `-h` (`--help`).
+Short forms: `-y` (`--yes`), `-n` (`--dry-run`), `-h` (`--help`); `--purge-configs`
+has none.
 
 It lists everything it will remove and asks first; without `--yes`, a prompt
 that gets no answer counts as "no". Snap and Flatpak steps are skipped when

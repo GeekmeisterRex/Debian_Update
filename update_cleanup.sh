@@ -3,7 +3,8 @@
 # update_cleanup.sh - Remove unused and expired packages from a Debian-based
 # system without updating anything: apt packages that are no longer needed,
 # obsolete downloaded .deb files, disabled (superseded) Snap revisions and
-# unused Flatpak runtimes.
+# unused Flatpak runtimes. Then list installed packages that are no longer
+# in any repository (without removing them).
 #
 # Works on Debian, Ubuntu, Raspberry Pi OS, Linux Mint, Pop!_OS, etc.
 #
@@ -11,11 +12,12 @@
 #   sudo ./update_cleanup.sh                  # show what will be removed, ask, remove it
 #   sudo ./update_cleanup.sh --yes            # don't ask (for cron)
 #   sudo ./update_cleanup.sh --purge-configs  # also purge leftover config files
-#   ./update_cleanup.sh --dry-run             # only show what would be removed
+#   ./update_cleanup.sh --dry-run             # only show what would be removed (and the list)
 #   ./update_cleanup.sh --help                # print this text
 #
-# Short forms: -y (--yes), -n (--dry-run), -h (--help). Options can be
-# combined in any order.
+# Short forms: -y (--yes), -n (--dry-run), -h (--help); --purge-configs has
+# none. Options can be combined in any order. The script takes no other
+# arguments.
 #
 # What it removes, in order:
 #   1. apt packages that were installed as dependencies and are no longer
@@ -44,15 +46,15 @@
 #   5. Flatpak runtimes and extensions that no installed app uses any more
 #      ("flatpak uninstall --unused", system-wide installs only).
 #
-# The running kernel is protected: nothing it needs is removed or purged. The packages it needs are: every package
-# named after its release ("uname -r"), such as linux-image-<release>,
-# linux-modules-<release>, linux-modules-extra-<release> and
-# linux-headers-<release>; every package that owns its modules
-# (/lib/modules/<release>), its files in /boot, the Raspberry Pi kernel
-# images in /boot/firmware, or firmware (/lib/firmware); and every DKMS
-# package (removing one deletes its module from the running kernel too).
-# Before every apt removal, apt's plan is simulated, and the script stops
-# with nothing removed if it would touch one of them.
+# The running kernel is protected: nothing it needs is removed or purged. The
+# packages it needs are: every package named after its release ("uname -r"),
+# such as linux-image-<release>, linux-modules-<release>,
+# linux-modules-extra-<release> and linux-headers-<release>; every package
+# that owns its modules (/lib/modules/<release>), its files in /boot, the
+# Raspberry Pi kernel images in /boot/firmware, or firmware (/lib/firmware);
+# and every DKMS package (removing one deletes its module from the running
+# kernel too). Before every apt removal, apt's plan is simulated, and the
+# script stops with nothing removed if it would touch one of them.
 #
 # At the end (also after a dry run), the script lists installed packages that
 # no configured repository offers any more, in any version: for example ones
@@ -74,6 +76,9 @@
 # one is removing), and holds the lock itself while it removes. apt waits up
 # to 5 minutes for another apt (e.g. unattended-upgrades) to finish.
 # Hang-ups (e.g. a dropped SSH connection) are ignored once removal starts.
+#
+# See also debian_update_system.sh, which updates the system and can revert
+# its runs.
 #
 # --help prints this whole comment block.
 #

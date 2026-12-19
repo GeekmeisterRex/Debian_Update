@@ -13,14 +13,15 @@
 #   sudo ./debian_update_system.sh --purge-configs     # also purge leftover config files
 #   sudo ./debian_update_system.sh --no-backup         # update without backups (can't be reverted)
 #   ./debian_update_system.sh --list                   # list recorded runs
-#   ./debian_update_system.sh --show [ID]              # show what a run changed (default: latest)
-#   sudo ./debian_update_system.sh --revert [ID]       # undo a run's changes (default: latest)
+#   ./debian_update_system.sh --show [ID]              # show what a run changed (default: latest run)
+#   sudo ./debian_update_system.sh --revert [ID]       # undo a run (default: latest not yet reverted)
 #   sudo ./debian_update_system.sh --expunge-backups   # delete the backups of all runs
 #   ./debian_update_system.sh --help                   # print this text
 #
-# Short forms: -r (--reboot), -y (--yes), -l (--list), -h (--help). Options
-# can be combined in any order, and the run ID can come before or after them
-# (e.g. "--revert --yes 20261028-203803"). Run IDs are shown by --list.
+# Short forms: -r (--reboot), -y (--yes), -l (--list), -h (--help); the other
+# options have none. Options can be combined in any order, and the run ID can
+# come before or after them (e.g. "--revert --yes 20261028-203803"). Run IDs
+# are shown by --list; anything not in that form is rejected.
 # --purge-configs and --no-backup only apply to an update, and --reboot to an
 # update or a revert.
 #
@@ -38,15 +39,14 @@
 # not installed. The update is faster and uses no extra disk space, but the
 # packages it upgrades or removes can't be put back with --revert. The run is
 # still recorded, so --list and --show work for it (--list shows its backups
-# as "none").
-# Because runs must be reverted newest first, older runs can't be reverted
-# either once a --no-backup run has changed packages.
+# as "none"). Because runs must be reverted newest first, older runs can't be
+# reverted either once a --no-backup run has changed packages.
 #
 # --expunge-backups deletes the saved packages (debs/) and config archives of
 # every recorded run, to free disk space, after showing how much it will free
 # and asking (--yes skips the question). The run records stay, so --list and
 # --show still work, but none of those runs can be reverted afterwards. It
-# can't run while an update or revert is running.
+# can't run while an update, a revert or update_cleanup.sh is running.
 #
 # What an update does, in order:
 #   1. Install dpkg-repack if it is missing (it is used for the backups; not
@@ -84,8 +84,9 @@
 # running kernel in place (as Raspberry Pi OS does with its kernel packages)
 # is allowed, like apt does; the reboot check then asks for a reboot.
 #
-# Only one copy of the script can update, revert or expunge backups at a
-# time. apt commands wait up to 5 minutes for another apt (e.g.
+# Only one update, revert or --expunge-backups can run at a time, and none
+# while update_cleanup.sh is removing packages (they share one lock; a lock
+# left by a killed run is taken over). apt commands wait up to 5 minutes for another apt (e.g.
 # unattended-upgrades) to finish. Hang-ups (e.g. a dropped SSH connection)
 # are ignored once an update, revert or --expunge-backups has started, so apt
 # is never cut off halfway; the output still goes to the run's log. An update
@@ -104,17 +105,17 @@
 # A revert is all or nothing: it first checks that every package has a backup
 # and simulates the whole change with apt, and changes nothing if either
 # fails. Runs must be reverted newest first. Packages the running kernel
-# needs (see below) are never removed (the script prints how to remove them
+# needs (see above) are never removed (the script prints how to remove them
 # after a reboot), and manual/automatic install marks are put back as they
-# were. If a revert fails
-# partway, the run is marked partially-reverted and --revert can be run
-# again. Snap and Flatpak are rolled back on a best-effort basis: a snap can
+# were. If a revert fails partway, the run is marked partially-reverted and
+# --revert can be run again. Snap and Flatpak are rolled back on a best-effort basis: a snap can
 # only go back to a revision still on disk, and a Flatpak commit only while
 # its remote still offers it. After a revert, the next update upgrades the
 # packages again; the script prints the "apt-mark hold" command to stop that.
 #
-# Runs are recorded in /var/lib/debian-update-system; package backups are
-# kept for the last 5 runs (see KEEP_BACKUPS). Records made by older versions
+# Runs are recorded in /var/lib/debian-update-system; backups (saved packages
+# and config archives) are kept for the last 5 runs that have them
+# (KEEP_BACKUPS in the script). Records made by older versions
 # of this script in /var/lib/update-system are moved there the next time the
 # script runs as root (update, revert or --expunge-backups); until then,
 # --list and --show read them where they are.
@@ -125,7 +126,7 @@
 # where the run ID is the start time as YYYYmmdd-HHMMSS
 # (plus -2, -3, ... if needed to keep it unique):
 #   before.tsv, after.tsv    installed packages ("name:arch<TAB>version")
-#   changes.tsv              what differs between the two (see diff_states)
+#   changes.tsv              what differs: changed, installed or removed
 #   manual-before.txt        packages that were marked as manually installed
 #   snap-*.tsv, flatpak-*.tsv  Snap revisions / Flatpak commits before and after
 #   debs/                    saved .debs, listed in debs/index.tsv
@@ -143,6 +144,9 @@
 #
 # The top folder also holds "lock", the PID of the update, revert,
 # --expunge-backups or update_cleanup.sh that is running now (if any).
+#
+# See also update_cleanup.sh, which only removes unused packages, Snap
+# revisions and Flatpak runtimes, without updating anything.
 #
 # --help prints this whole comment block.
 #
