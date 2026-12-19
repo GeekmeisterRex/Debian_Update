@@ -382,7 +382,8 @@ kernel_protected_packages() {
         done
         if (( ${#paths[@]} > 0 )); then
             # "pkg1, pkg2:arch: /path"; "diversion by ..." lines are skipped.
-            { dpkg -S -- "${paths[@]}" 2>/dev/null || true; } |
+            # LC_ALL=C: the "diversion by" lines are translated otherwise.
+            { LC_ALL=C dpkg -S -- "${paths[@]}" 2>/dev/null || true; } |
                 awk '!/^diversion / {
                     sub(/: \/.*/, ""); n = split($0, a, ", ")
                     for (i = 1; i <= n; i++) { sub(/:.*/, "", a[i]); print a[i] }

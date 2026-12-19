@@ -7,7 +7,8 @@ Mint, Pop!_OS, ...):
   are no longer needed, and records each run so its package changes can be
   reverted afterwards. Most of this README is about it.
 - `update_cleanup.sh` only removes unused and expired packages, Snap revisions
-  and Flatpak runtimes, without updating anything. See
+  and Flatpak runtimes, without updating anything, and lists installed
+  packages that are no longer in any repository. See
   [update_cleanup.sh](#update_cleanupsh) at the end.
 
 ## Requirements
@@ -246,6 +247,15 @@ and ignores hang-ups once it has started removing. The plan also lists
 packages it keeps, and why: because the running kernel needs them, or
 because another installed package still refers to them. It ends by showing
 roughly how much space it freed on `/`.
+
+At the end (and after `--dry-run`) it lists installed packages that no
+configured repository offers any more, in any version: for example packages
+dropped from the distribution after a release upgrade, packages from a PPA or
+repository that was since removed, or packages installed from a downloaded
+`.deb`. These are only listed, never removed; remove any you don't need with
+`sudo apt-get remove <package>`. The check uses apt's package lists as of the
+last `apt-get update`, which the cleanup doesn't run, so run that first for an
+up-to-date result. Without any package lists it says it can't check.
 
 Its removals aren't recorded, so `debian_update_system.sh --revert` can't undo
 them. Removing disabled Snap revisions also means `snap revert`, and the Snap
