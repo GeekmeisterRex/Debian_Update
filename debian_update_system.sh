@@ -1,26 +1,28 @@
 #!/usr/bin/env bash
 #
-# update-system.sh - Fully update a Debian-based system, remove unused packages,
+# debian_update_system.sh - Fully update a Debian-based system, remove unused packages,
 # and record each run so its package changes can be reverted afterwards.
 #
 # Works on Debian, Ubuntu, Raspberry Pi OS, Linux Mint, Pop!_OS, etc.
 #
 # Usage:
-#   sudo ./update-system.sh                # update, upgrade, clean up
-#   sudo ./update-system.sh --reboot       # also reboot automatically if required
-#   sudo ./update-system.sh --yes          # don't ask before repairing packages
-#   ./update-system.sh --list              # list recorded runs
-#   ./update-system.sh --show [ID]         # show what a run changed (default: latest)
-#   sudo ./update-system.sh --revert [ID]  # undo a run's changes (default: latest)
-#   ./update-system.sh --help              # print this text
+#   sudo ./debian_update_system.sh                  # update, upgrade, clean up
+#   sudo ./debian_update_system.sh --reboot         # also reboot automatically if required
+#   sudo ./debian_update_system.sh --yes            # don't ask before repairing packages
+#   sudo ./debian_update_system.sh --purge-configs  # also purge leftover config files
+#   ./debian_update_system.sh --list                # list recorded runs
+#   ./debian_update_system.sh --show [ID]           # show what a run changed (default: latest)
+#   sudo ./debian_update_system.sh --revert [ID]    # undo a run's changes (default: latest)
+#   ./debian_update_system.sh --help                # print this text
 #
 # Short forms: -r (--reboot), -y (--yes), -l (--list), -h (--help). Options
 # can be combined in any order, and the run ID can come before or after them
 # (e.g. "--revert --yes 20261028-203803"). Run IDs are shown by --list.
 #
-# --yes answers yes to every confirmation prompt: the package-repair prompt of
-# an update and the "Proceed?" prompt of --revert. Use it for unattended runs
-# (e.g. cron); without it, a prompt that gets no answer counts as "no".
+# --yes answers yes to every confirmation prompt: the package-repair prompt and
+# the backup-problem prompt of an update, and the "Proceed?" prompt of
+# --revert. Use it for unattended runs (e.g. cron); without it, a prompt that
+# gets no answer counts as "no".
 # --list and --show only read the run records, so they don't need sudo.
 #
 # What an update does, in order:
@@ -29,11 +31,25 @@
 #      stops the script with nothing changed.
 #   2. Record the installed packages, then repair (if agreed), refresh the
 #      package lists, upgrade everything (full-upgrade), remove packages that
-#      are no longer needed, purge config files left by removed packages, and
-#      clear apt's download cache.
-#   3. Update Flatpak and Snap packages, if those are installed.
+#      are no longer needed, and clear apt's download cache. Removed packages
+#      keep their config files and data. With --purge-configs, config files
+#      left behind by removed packages are also purged (after being archived).
+#      Purging runs each package's purge script, which can also delete data
+#      (e.g. under /var/lib) that a revert can't bring back.
+#   3. Update Flatpak and Snap packages, if those are installed. A failure
+#      here is reported as a warning and doesn't stop the run.
 #   4. Record what changed, then report whether a reboot is needed (and reboot
 #      if --reboot was given).
+#
+# If a package can't be backed up, or there isn't enough free disk space for
+# the backups, the script asks before upgrading without them.
+#
+# Only one copy of the script can update or revert at a time. apt commands
+# wait up to 5 minutes for another apt (e.g. unattended-upgrades) to finish.
+# Hang-ups (e.g. a dropped SSH connection) are ignored once an update or
+# revert has started, so apt is never cut off halfway; the output still goes
+# to the run's log. If a run is stopped anyway (Ctrl+C, a kill), --revert
+# records what it changed and can then undo it.
 #
 # How reverting works: Debian repositories only carry the newest version of
 # each package, so old versions can't be downloaded later. Before each apt
@@ -54,8 +70,11 @@
 #   debs/                    saved .debs, listed in debs/index.tsv (removed
 #                            once the run is older than the last 5 runs)
 #   config-*.tar.gz          config files of packages that were removed/purged
-#   status                   running, completed, failed, reverted or
-#                            partially-reverted
+#
+# debs/ and config-*.tar.gz can hold your edited config files (which may
+# contain passwords or keys), so only root can read them.
+#   status                   running, completed, failed, interrupted,
+#                            reverted or partially-reverted
 #   started, finished, reverted, kernel   timestamps and the kernel at start
 #   update.log, revert.log   full output of the update and of any revert
 #
@@ -77,11 +96,13 @@ ORIG_ARGS=("$@")
 MODE=update
 AUTO_REBOOT=false
 ASSUME_YES=false
+PURGE_CONFIGS=false
 RUN_ID=
 while (( $# > 0 )); do
     case "$1" in
         -r|--reboot) AUTO_REBOOT=true ;;
         -y|--yes) ASSUME_YES=true ;;
+        --purge-configs) PURGE_CONFIGS=true ;;
         -l|--list) MODE=list ;;
         --show|--revert) MODE=${1#--} ;;
         -h|--help)
@@ -112,6 +133,10 @@ if [[ -n $RUN_ID && $MODE != show && $MODE != revert ]]; then
     echo "Unexpected argument: $RUN_ID (a run ID needs --show or --revert)" >&2
     exit 1
 fi
+if $PURGE_CONFIGS && [[ $MODE != update ]]; then
+    echo "--purge-configs only applies to an update." >&2
+    exit 1
+fi
 
 # --- Pre-flight checks -------------------------------------------------------
 
@@ -131,10 +156,14 @@ fi
 # existing config files on conflicts: --force-confdef takes the package's
 # default answer where there is one, and --force-confold otherwise keeps the
 # file already on disk (your edited copy) instead of replacing it with the
-# package's new version.
+# package's new version. DPkg::Lock::Timeout makes apt wait up to 5 minutes
+# for another apt (e.g. unattended-upgrades) instead of failing at once; it is
+# in APT_LOCK on its own for the commands that don't take APT_OPTS.
 export DEBIAN_FRONTEND=noninteractive
+APT_LOCK=(-o DPkg::Lock::Timeout=300)
 APT_OPTS=(
     -y
+    "${APT_LOCK[@]}"
     -o Dpkg::Options::=--force-confdef
     -o Dpkg::Options::=--force-confold
 )
@@ -263,6 +292,7 @@ save_deb() {
     fi
     if [[ -z $file ]]; then
         warn "could not back up $pkg $ver; --revert will not be able to restore it"
+        BACKUP_FAILED+=("$pkg:$arch $ver")
         return 0
     fi
     printf '%s\t%s\t%s\n' "$pkg:$arch" "$ver" "$file" >> "$DEB_DIR/index.tsv"
@@ -281,7 +311,8 @@ backup_conffiles() {
         fi
     done < <(dpkg-query -W -f='${Conffiles}\n' "$@" 2>/dev/null | awk '$1 ~ /^\// { print substr($1, 2) }')
     if (( ${#paths[@]} > 0 )); then
-        tar -C / -czf "$RUN_DIR/config-$(date +%s%N).tar.gz" -- "${paths[@]}"
+        # Only root may read the archive: config files can hold secrets.
+        ( umask 077 && tar -C / -czf "$RUN_DIR/config-$(date +%s%N).tar.gz" -- "${paths[@]}" )
         echo "  saved ${#paths[@]} config file(s) of packages being removed"
     fi
 }
@@ -299,12 +330,29 @@ backup_conffiles() {
 # removes them. A package can be listed more than once (e.g. reinstalled and
 # then removed); save_deb skips versions it has already saved.
 backup_packages_for() {
-    local sim name line pkg ver arch changed=() removed=()
+    local sim name line pkg ver arch need avail changed=() removed=()
+    BACKUP_FAILED=()
     # If the simulation fails, the real command will fail the same way and
     # report the error itself, so there is nothing to back up here.
     sim=$(apt-get -s "${APT_OPTS[@]}" "$@" 2>/dev/null) || return 0
     mapfile -t changed < <(awk '/^(Inst|Remv|Purg) / && $3 ~ /^\[/ { print $2 }' <<<"$sim")
     mapfile -t removed < <(awk '/^(Remv|Purg) / { print $2 }' <<<"$sim")
+
+    # Make sure the backups fit. A .deb is usually well under half the
+    # installed size of its package; on top of that, keep 256 MB free for apt
+    # itself. Running out of space halfway would leave the backups incomplete
+    # (and could make the upgrade itself fail).
+    if (( ${#changed[@]} > 0 )); then
+        need=$(dpkg-query -W -f='${Installed-Size}\n' "${changed[@]%%:*}" 2>/dev/null |
+            awk '{ s += $1 } END { print int(s / 2) + 262144 }') || need=262144
+        avail=$(df -Pk -- "$DEB_DIR" | awk 'NR == 2 { print $4 }')
+        if (( avail < need )); then
+            warn "backing up ${#changed[@]} package(s) needs about $(( need / 1024 )) MB free in $STATE_DIR, but only $(( avail / 1024 )) MB is free"
+            confirm "Continue anyway? Some packages may not be backed up, and the upgrade may run out of space." ||
+                die "Stopped before upgrading: free up disk space (e.g. delete old runs' debs/ folders in $RUNS_DIR) and try again."
+        fi
+    fi
+
     for name in "${changed[@]}"; do
         # Ask dpkg for the exact installed version and architecture rather
         # than parsing them out of apt's output. apt writes native and "all"
@@ -323,6 +371,15 @@ backup_packages_for() {
     if (( ${#removed[@]} > 0 )); then
         backup_conffiles "${removed[@]}"
     fi
+
+    # A revert is all or nothing, so one missing backup means the whole run
+    # can't be reverted. Ask before going ahead without it.
+    if (( ${#BACKUP_FAILED[@]} > 0 )); then
+        echo "These packages could not be backed up:"
+        printf '  %s\n' "${BACKUP_FAILED[@]}"
+        confirm "Continue anyway? This run will not be revertable with --revert." ||
+            die "Stopped before changing these packages. Fix the problem above (often disk space) and try again."
+    fi
 }
 
 # Keep package backups only for the newest KEEP_BACKUPS runs (called at the
@@ -335,6 +392,16 @@ prune_backups() {
     for (( i = 0; i < ${#dirs[@]} - KEEP_BACKUPS; i++ )); do
         rm -rf -- "${dirs[i]}"
     done
+}
+
+# --- Logging -----------------------------------------------------------------
+
+# Send everything printed from here on to the terminal and to the log file $1.
+# tee ignores hang-ups and interrupts, so it keeps writing the log while the
+# script records a run that was stopped with Ctrl+C or lost its terminal; -p
+# keeps it going (into the log) if the terminal goes away.
+start_log() {
+    exec > >(trap '' HUP INT TERM; exec tee -p -a "$1") 2>&1
 }
 
 # --- Reboot check ------------------------------------------------------------
@@ -372,7 +439,8 @@ report_reboot() {
     # Compare the running kernel with the newest installed kernel of the same
     # flavour (e.g. -v8 or -2712 on a Pi, -amd64 on a PC).
     running=$(uname -r)
-    newest=$(find /lib/modules -mindepth 1 -maxdepth 1 -name "*-${running##*-}" -printf '%f\n' | sort -V | tail -n 1)
+    newest=$(find /lib/modules -mindepth 1 -maxdepth 1 -name "*-${running##*-}" -printf '%f\n' 2>/dev/null |
+        sort -V | tail -n 1) || newest=
     if [[ ! -d /lib/modules/$running ]]; then
         reasons+=("the running kernel ($running) is no longer installed")
     elif [[ -n $newest && $newest != "$running" ]]; then
@@ -406,10 +474,7 @@ finish_run() {
     local rc=$1 changed installed removed
     # Record as much as possible even if a step here fails.
     set +e
-    installed_packages > "$RUN_DIR/after.tsv"
-    snap_revisions > "$RUN_DIR/snap-after.tsv"
-    flatpak_commits > "$RUN_DIR/flatpak-after.tsv"
-    diff_states "$RUN_DIR/before.tsv" "$RUN_DIR/after.tsv" > "$RUN_DIR/changes.tsv"
+    record_after "$RUN_DIR"
     if (( rc == 0 )); then
         echo completed > "$RUN_DIR/status"
     else
@@ -424,6 +489,16 @@ finish_run() {
     echo "$changed changed, $installed newly installed, $removed removed."
     echo "Details: $0 --show $RUN_ID    Undo: sudo $0 --revert $RUN_ID"
     set -e
+}
+
+# Record the state after a run in its folder $1: after.tsv, the Snap and
+# Flatpak "after" files, and changes.tsv. Used by finish_run, and by
+# revert_run for a run that was killed before it could record this itself.
+record_after() {
+    installed_packages > "$1/after.tsv"
+    snap_revisions > "$1/snap-after.tsv"
+    flatpak_commits > "$1/flatpak-after.tsv"
+    diff_states "$1/before.tsv" "$1/after.tsv" > "$1/changes.tsv"
 }
 
 # The default mode: check for broken packages (asking before any repair),
@@ -484,10 +559,16 @@ run_update() {
     fi
     RUN_DIR=$RUNS_DIR/$RUN_ID
     DEB_DIR=$RUN_DIR/debs
-    mkdir "$RUN_DIR" "$DEB_DIR"
+    # debs/ holds repacked packages, which include your edited config files
+    # (which can hold passwords or keys), so only root may open it. Runs made
+    # by older versions of this script are locked down the same way.
+    mkdir "$RUN_DIR"
+    mkdir -m 700 "$DEB_DIR"
+    find "$RUNS_DIR" -mindepth 2 -maxdepth 2 \( -name debs -type d -exec chmod 700 {} + \) -o \
+        \( -name 'config-*.tar.gz' -exec chmod 600 {} + \)
     : > "$DEB_DIR/index.tsv"
     # From here on, everything printed also goes to the run's log file.
-    exec > >(tee -a "$RUN_DIR/update.log") 2>&1
+    start_log "$RUN_DIR/update.log"
 
     step "Recording the current state as run $RUN_ID"
     echo running > "$RUN_DIR/status"
@@ -500,7 +581,7 @@ run_update() {
     echo "$(wc -l < "$RUN_DIR/before.tsv") packages recorded in $RUN_DIR"
     # If any step below fails, set -e exits the script; this makes sure the
     # run is still recorded (as "failed") so it can be inspected and reverted.
-    trap 'finish_run $?' EXIT
+    trap 'finish_run $?; release_lock' EXIT
 
     # Every step below that can upgrade or remove packages is preceded by a
     # backup: backup_packages_for with the same apt-get arguments, or, for the
@@ -529,7 +610,7 @@ run_update() {
     fi
 
     step "Refreshing package lists"
-    apt-get update
+    apt-get "${APT_LOCK[@]}" update
 
     step "Backing up the packages that will be upgraded"
     backup_packages_for full-upgrade
@@ -537,50 +618,59 @@ run_update() {
     step "Upgrading installed packages (including dependency changes)"
     apt-get "${APT_OPTS[@]}" full-upgrade
 
+    # A plain remove (not --purge) keeps each package's config files and data,
+    # so a revert that reinstalls the package finds them where they were.
     step "Removing packages that are no longer needed"
-    backup_packages_for autoremove --purge
-    apt-get "${APT_OPTS[@]}" autoremove --purge
+    backup_packages_for autoremove
+    apt-get "${APT_OPTS[@]}" autoremove
 
-    # Packages removed in the past without --purge stay listed as "rc" (removed,
-    # config files remain). Their config files are archived before the purge.
-    step "Purging leftover config files from removed packages"
-    mapfile -t rc_pkgs < <(dpkg -l | awk '/^rc/ { print $2 }')
-    if (( ${#rc_pkgs[@]} > 0 )); then
-        backup_conffiles "${rc_pkgs[@]}"
-        apt-get "${APT_OPTS[@]}" purge "${rc_pkgs[@]}"
-    else
-        echo "None found."
+    # Removed packages stay listed as "rc" (removed, config files remain).
+    # Purging them is opt-in: a package's purge script can delete more than
+    # its config files (data under /var/lib, for example), and only the
+    # config files are archived first, so a revert can't restore the rest.
+    if $PURGE_CONFIGS; then
+        step "Purging leftover config files from removed packages"
+        mapfile -t rc_pkgs < <(dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\n' |
+            awk -F'\t' '$1 ~ /^rc/ { print $2 }')
+        if (( ${#rc_pkgs[@]} > 0 )); then
+            backup_conffiles "${rc_pkgs[@]}"
+            apt-get "${APT_OPTS[@]}" purge "${rc_pkgs[@]}"
+        else
+            echo "None found."
+        fi
     fi
 
     # Safe to clear: anything a revert needs was already copied into $DEB_DIR.
     step "Clearing the downloaded package cache"
-    apt-get clean
+    apt-get "${APT_LOCK[@]}" clean
 
     # Flatpak and Snap keep their own versions outside apt, so they aren't
     # backed up as .debs; their before/after state is recorded instead (see
     # snap_revisions and flatpak_commits), and revert_run tries to roll them
     # back. That is best effort: see the notes in revert_run.
+    # The apt upgrade is already done at this point, so a failure here (no
+    # network, snapd busy with another change, ...) is only a warning: the run
+    # still gets recorded as completed and the reboot check still runs.
     if command -v flatpak >/dev/null 2>&1; then
         step "Updating Flatpak apps and removing unused runtimes"
-        flatpak update -y --noninteractive
-        flatpak uninstall -y --unused --noninteractive
+        flatpak update -y --noninteractive || warn "flatpak update failed; see the messages above"
+        flatpak uninstall -y --unused --noninteractive || warn "removing unused Flatpak runtimes failed"
     fi
 
     if command -v snap >/dev/null 2>&1; then
         step "Refreshing Snap packages"
-        snap refresh
+        snap refresh || warn "snap refresh failed; see the messages above"
         # Remove superseded revisions, but keep the ones that were active before
         # this run so --revert can switch back to them.
-        snap list --all | awk '/disabled/ { print $1, $3 }' |
-            while read -r name rev; do
-                if ! grep -qxF "$name"$'\t'"$rev" "$RUN_DIR/snap-before.tsv"; then
-                    snap remove "$name" --revision="$rev"
-                fi
-            done
+        while read -r name rev; do
+            if ! grep -qxF "$name"$'\t'"$rev" "$RUN_DIR/snap-before.tsv"; then
+                snap remove "$name" --revision="$rev" || warn "could not remove old revision $rev of snap $name"
+            fi
+        done < <(snap list --all 2>/dev/null | awk '/disabled/ { print $1, $3 }')
     fi
 
     # Record the run before the reboot check, which may reboot the machine.
-    trap - EXIT
+    trap release_lock EXIT
     finish_run 0
     report_reboot
 }
@@ -602,7 +692,7 @@ all_runs() {
 # --show) or the latest one that has not been fully reverted yet
 # ("revertable", for --revert; failed and partially-reverted runs count).
 resolve_run() {
-    local runs id
+    local runs id i
     mapfile -t runs < <(all_runs)
     (( ${#runs[@]} > 0 )) || die "No runs recorded yet."
     if [[ -n $RUN_ID ]]; then
@@ -697,11 +787,22 @@ revert_run() {
     NATIVE_ARCH=$(dpkg --print-architecture)
     KERNEL_SUMS_BEFORE=$(kernel_image_sums)
 
-    # A "running" run has no after-state to compare against: either it is
-    # still going, or it was killed before finish_run could record it.
+    # A "running" run has no after-state yet. This script holds the lock, so
+    # the run is not still going: it was killed (e.g. with kill -9, or by a
+    # power cut) before finish_run could record it. Record it now, from what
+    # is installed at this moment, so it can be reverted like any other run.
     case "$(run_status "$RUN_ID")" in
         reverted) die "Run $RUN_ID has already been reverted." ;;
-        running) die "Run $RUN_ID has not finished (or was interrupted before it could be recorded)." ;;
+        running)
+            [[ -f $dir/before.tsv ]] || die "Run $RUN_ID was interrupted before it recorded anything; there is nothing to revert."
+            warn "run $RUN_ID was interrupted before it finished; recording what it changed now"
+            if [[ -n $(dpkg --audit 2>/dev/null) ]]; then
+                warn "some packages were left half-installed; if the revert fails, run 'sudo dpkg --configure -a' first"
+            fi
+            record_after "$dir"
+            echo interrupted > "$dir/status"
+            date -Is > "$dir/finished"
+            ;;
     esac
     # Runs must be undone newest first: a later run may have upgraded the same
     # packages again, and its backups hold the versions this run installed.
@@ -790,7 +891,7 @@ revert_run() {
     # Nothing has been changed up to this point.
     confirm "Proceed?" || die "Cancelled; nothing was changed."
     # Start logging only after confirmation, so a cancelled revert leaves no log.
-    exec > >(tee -a "$dir/revert.log") 2>&1
+    start_log "$dir/revert.log"
 
     # Config files go back first. When the packages are then reinstalled,
     # --force-confold keeps these restored (possibly edited) files instead of
@@ -829,10 +930,25 @@ revert_run() {
     # exactly this reason.
     if command -v snap >/dev/null 2>&1 && [[ -s $dir/snap-before.tsv ]]; then
         while IFS=$'\t' read -r kind name rev new; do
-            if [[ $kind == changed ]]; then
-                step "Reverting snap $name to revision $rev"
-                snap revert "$name" --revision="$rev" || warn "could not revert snap $name"
-            fi
+            case "$kind" in
+                changed)
+                    step "Reverting snap $name to revision $rev"
+                    snap revert "$name" --revision="$rev" || warn "could not revert snap $name"
+                    ;;
+                installed)
+                    # Only if the run installed it (e.g. a new base snap that
+                    # a refresh pulled in), not one installed by hand since.
+                    if grep -q "^$name"$'\t' "$dir/snap-after.tsv" 2>/dev/null; then
+                        step "Removing snap $name, which the run installed"
+                        snap remove "$name" || warn "could not remove snap $name"
+                    fi
+                    ;;
+                removed)
+                    # A removed snap's revision is gone from disk; the store
+                    # only offers its current one.
+                    warn "snap $name (revision $rev) was removed by the run; reinstall it with: sudo snap install $name"
+                    ;;
+            esac
         done < <(diff_states "$dir/snap-before.tsv" <(snap_revisions))
     fi
 
@@ -887,7 +1003,53 @@ revert_run() {
     report_reboot
 }
 
+# --- Locking -----------------------------------------------------------------
+
+# Only one update or revert may run at a time: two at once would mix up their
+# records and backups. The lock is a file holding the PID of the run that owns
+# it. A PID file is used rather than flock on an open file descriptor because
+# dpkg restarts services during an upgrade, and a daemon started that way
+# could inherit the descriptor and hold the lock long after this script ends.
+LOCK_FILE=$STATE_DIR/lock
+
+# True if the lock belongs to a copy of this script that is still running.
+lock_held() {
+    local pid
+    pid=$(cat "$LOCK_FILE" 2>/dev/null) || return 1
+    [[ $pid =~ ^[0-9]+$ && $pid != "$$" ]] || return 1
+    # Check the command line too, in case the PID was reused after a reboot.
+    [[ $(ps -o args= -p "$pid" 2>/dev/null) == *"$(basename -- "$0")"* ]]
+}
+
+take_lock() {
+    mkdir -p "$RUNS_DIR"
+    if lock_held; then
+        die "Another update or revert is already running (PID $(cat "$LOCK_FILE")). Wait for it to finish."
+    fi
+    # Left behind by a run that was killed: take it over.
+    rm -f -- "$LOCK_FILE"
+    # noclobber makes creating the file atomic, so of two copies started at
+    # the same moment only one gets the lock.
+    ( set -C; echo $$ > "$LOCK_FILE" ) 2>/dev/null ||
+        die "Another update or revert is already running. Wait for it to finish."
+}
+
+release_lock() {
+    if [[ $(cat "$LOCK_FILE" 2>/dev/null) == "$$" ]]; then
+        rm -f -- "$LOCK_FILE"
+    fi
+}
+
 # --- Main --------------------------------------------------------------------
+
+if [[ $MODE == update || $MODE == revert ]]; then
+    take_lock
+    trap release_lock EXIT
+    # A hang-up (e.g. a dropped SSH connection) must not stop apt or dpkg
+    # halfway through. Ignored signals are inherited, so apt and dpkg ignore it
+    # too; the output keeps going to the run's log (see start_log).
+    trap '' HUP
+fi
 
 # MODE was set by the options at the top; with no mode option it is "update".
 case "$MODE" in
