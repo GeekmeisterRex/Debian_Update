@@ -1,9 +1,14 @@
 # Debian_Update
 
-`debian_update_system.sh` fully updates a Debian-based system (Debian, Ubuntu,
-Raspberry Pi OS, Linux Mint, Pop!_OS, ...), cleans up packages that are no
-longer needed, and records each run so its package changes can be reverted
-afterwards.
+Two scripts for Debian-based systems (Debian, Ubuntu, Raspberry Pi OS, Linux
+Mint, Pop!_OS, ...):
+
+- `debian_update_system.sh` fully updates the system, cleans up packages that
+  are no longer needed, and records each run so its package changes can be
+  reverted afterwards. Most of this README is about it.
+- `update_cleanup.sh` only removes unused and expired packages, Snap revisions
+  and Flatpak runtimes, without updating anything. See
+  [update_cleanup.sh](#update_cleanupsh) at the end.
 
 ## Requirements
 
@@ -99,9 +104,8 @@ version (from apt's cache, the archive, or rebuilt with `dpkg-repack`).
 - A revert is all or nothing: it checks that every backup exists and simulates
   the whole change with apt first, and changes nothing if either fails.
 - Runs must be reverted newest first.
-- The running kernel's packages (`linux-image-<version>`,
-  `linux-modules-<version>`, ... for the version in `uname -r`) are never
-  removed; the script prints how to remove them after a reboot.
+- Packages the running kernel needs (see [The running kernel](#the-running-kernel))
+  are never removed; the script prints how to remove them after a reboot.
 - Manual/automatic install marks are restored.
 - If a revert fails partway, the run is marked `partially-reverted` and
   `--revert` can be run again.
@@ -123,11 +127,35 @@ many runs have backups and how much space they take, and asks before deleting
 (`--yes` skips the question). The run records stay, so `--list` and `--show`
 still work, but none of those runs can be reverted afterwards.
 
+## The running kernel
+
+Neither script ever removes or purges a package the running kernel needs:
+
+- packages named after its release (`uname -r`), such as
+  `linux-image-<release>`, `linux-modules-<release>`,
+  `linux-modules-extra-<release>` and `linux-headers-<release>`;
+- packages that own its modules (`/lib/modules/<release>`), its files in
+  `/boot`, the Raspberry Pi kernel images in `/boot/firmware`, or firmware
+  (`/lib/firmware`), which the kernel loads while it runs;
+- DKMS packages, since removing one deletes its module from the running
+  kernel too.
+
+`autoremove` is told never to choose them (on top of apt's own protection of
+the running kernel), `--purge-configs` leaves their config files alone, and
+before every step that can remove packages (repair, upgrade, autoremove,
+revert, and the removals of `update_cleanup.sh`) apt's plan is simulated; if it
+would remove one of them, the script stops that step with nothing changed.
+`update_cleanup.sh` lists them as kept.
+
+Upgrading a package of the running kernel in place, as Raspberry Pi OS does
+with its kernel packages, is still allowed, as with plain apt; the update then
+reports that a reboot is needed.
+
 ## Safety
 
-- Only one update, revert or `--expunge-backups` can run at a time, and apt
-  waits up to 5 minutes for another apt (such as unattended-upgrades) to
-  finish.
+- Only one update, revert, `--expunge-backups` or `update_cleanup.sh` can
+  run at a time (they share one lock), and apt waits up to 5 minutes for
+  another apt (such as unattended-upgrades) to finish.
 - Hang-ups (e.g. a dropped SSH connection) are ignored once an update, revert
   or `--expunge-backups` has started, so apt is never cut off halfway. Output
   keeps going to the run's log.
@@ -156,8 +184,9 @@ start in the same second). Each folder holds:
 | `started`, `finished`, `reverted`, `kernel` | timestamps and the kernel at start |
 | `update.log`, `revert.log` | full output of the update and of any revert |
 
-`/var/lib/debian-update-system/lock` holds the PID of the update, revert or
-`--expunge-backups` that is running, if any.
+`/var/lib/debian-update-system/lock` holds the PID of the update, revert,
+`--expunge-backups` or `update_cleanup.sh` that is running, if any. A lock
+whose process is gone (e.g. after a crash) is taken over automatically.
 
 Older versions of the script used `/var/lib/update-system`. Those records are
 moved to the new folder the next time the script runs as root (update, revert
@@ -170,3 +199,55 @@ To keep the records somewhere else, e.g. for testing, set
 ```sh
 sudo DEBIAN_UPDATE_STATE_DIR=/tmp/update-test ./debian_update_system.sh
 ```
+
+## update_cleanup.sh
+
+`update_cleanup.sh` cleans up without updating anything:
+
+1. apt packages that were installed as dependencies and are no longer needed
+   (the ones `apt-get autoremove` would remove), including old kernels; apt
+   never removes the running one, and neither does the script (see
+   [The running kernel](#the-running-kernel)). Their config files and data
+   are kept.
+   Each one is double-checked first: it is only removed if no other installed
+   package that stays installed still refers to it, by name or through a
+   virtual package it provides, in any Depends, Pre-Depends, Recommends or
+   Suggests field (each alternative of `a | b` counts). Packages that are
+   still referred to are kept and listed with the package that refers to
+   them. Exactly the checked packages are then removed; if apt would remove
+   anything else along with them, the script stops before removing anything.
+2. Downloaded `.deb` files in apt's cache that can no longer be downloaded
+   (`apt-get autoclean`).
+3. With `--purge-configs`: config files left behind by packages removed
+   earlier. A package's purge script can also delete its data (e.g. under
+   `/var/lib`), so this is opt-in.
+4. Disabled Snap revisions, i.e. the previous revision Snap keeps after each
+   refresh.
+5. Flatpak runtimes and extensions no installed app uses any more
+   (system-wide installs).
+
+```sh
+sudo ./update_cleanup.sh                  # show what will be removed, ask, remove it
+sudo ./update_cleanup.sh --yes            # don't ask (for cron)
+sudo ./update_cleanup.sh --purge-configs  # also purge leftover config files
+./update_cleanup.sh --dry-run             # only show what would be removed (no sudo needed)
+./update_cleanup.sh --help                # full documentation
+```
+
+Short forms: `-y` (`--yes`), `-n` (`--dry-run`), `-h` (`--help`).
+
+It lists everything it will remove and asks first; without `--yes`, a prompt
+that gets no answer counts as "no". Snap and Flatpak steps are skipped when
+they aren't installed, and a failure in them is only a warning. It shares
+`debian_update_system.sh`'s lock, so it won't run while that script is
+updating, reverting or deleting backups (and that script won't start while
+the cleanup is removing). It waits up to 5 minutes for another apt to finish,
+and ignores hang-ups once it has started removing. The plan also lists
+packages it keeps, and why: because the running kernel needs them, or
+because another installed package still refers to them. It ends by showing
+roughly how much space it freed on `/`.
+
+Its removals aren't recorded, so `debian_update_system.sh --revert` can't undo
+them. Removing disabled Snap revisions also means `snap revert`, and the Snap
+part of `debian_update_system.sh --revert`, have no older revision to go back
+to.
