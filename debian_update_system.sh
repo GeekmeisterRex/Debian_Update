@@ -19,6 +19,7 @@
 # Short forms: -r (--reboot), -y (--yes), -l (--list), -h (--help). Options
 # can be combined in any order, and the run ID can come before or after them
 # (e.g. "--revert --yes 20261028-203803"). Run IDs are shown by --list.
+# --purge-configs only applies to an update.
 #
 # --yes answers yes to every confirmation prompt: the package-repair prompt and
 # the backup-problem prompt of an update, and the "Proceed?" prompt of
@@ -27,6 +28,7 @@
 # --list and --show only read the run records, so they don't need sudo.
 #
 # What an update does, in order:
+#   0. Install dpkg-repack if it is missing (it is used for the backups).
 #   1. If an earlier install was interrupted and left packages broken, show
 #      what repairing them would change and ask before doing it. Declining
 #      stops the script with nothing changed.
@@ -49,8 +51,10 @@
 # wait up to 5 minutes for another apt (e.g. unattended-upgrades) to finish.
 # Hang-ups (e.g. a dropped SSH connection) are ignored once an update or
 # revert has started, so apt is never cut off halfway; the output still goes
-# to the run's log. If a run is stopped anyway (Ctrl+C, a kill), --revert
-# records what it changed and can then undo it.
+# to the run's log. An update stopped with Ctrl+C or an error is still
+# recorded (as "failed") and can be reverted. One that was killed outright
+# (kill -9, a power cut) stays "running"; --revert then records what it
+# changed (status "interrupted") and undoes it.
 #
 # How reverting works: Debian repositories only carry the newest version of
 # each package, so old versions can't be downloaded later. Before each apt
@@ -59,10 +63,23 @@
 # each affected package, plus the config files of packages being removed.
 # A revert reinstalls those saved .debs and removes what the run added.
 #
+# A revert is all or nothing: it first checks that every package has a backup
+# and simulates the whole change with apt, and changes nothing if either
+# fails. Runs must be reverted newest first. The running kernel is never
+# removed (the script prints how to remove it after a reboot), and manual/
+# automatic install marks are put back as they were. If a revert fails
+# partway, the run is marked partially-reverted and --revert can be run
+# again. Snap and Flatpak are rolled back on a best-effort basis: a snap can
+# only go back to a revision still on disk, and a Flatpak commit only while
+# its remote still offers it. After a revert, the next update upgrades the
+# packages again; the script prints the "apt-mark hold" command to stop that.
+#
 # Runs are recorded in /var/lib/debian-update-system; package backups are
 # kept for the last 5 runs (see KEEP_BACKUPS). Records made by older versions
 # of this script in /var/lib/update-system are moved there on the next update
-# or revert.
+# or revert; until then, --list and --show read them where they are.
+# DEBIAN_UPDATE_STATE_DIR (or the older UPDATE_SYSTEM_STATE_DIR) can point
+# the records somewhere else, e.g. for testing.
 #
 # Each run gets its own folder, /var/lib/debian-update-system/runs/<RUN_ID>/,
 # where the run ID is the start time as YYYYmmdd-HHMMSS
@@ -81,6 +98,9 @@
 #
 # debs/ and config-*.tar.gz can hold your edited config files (which may
 # contain passwords or keys), so only root can read them.
+#
+# The top folder also holds "lock", the PID of the update or revert that is
+# running now (if any).
 #
 # --help prints this whole comment block.
 #
