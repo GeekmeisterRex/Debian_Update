@@ -1,9 +1,14 @@
 # Debian_Update
 
-`debian_update_system.sh` fully updates a Debian-based system (Debian, Ubuntu,
-Raspberry Pi OS, Linux Mint, Pop!_OS, ...), cleans up packages that are no
-longer needed, and records each run so its package changes can be reverted
-afterwards.
+Two scripts for Debian-based systems (Debian, Ubuntu, Raspberry Pi OS, Linux
+Mint, Pop!_OS, ...):
+
+- `debian_update_system.sh` fully updates the system, cleans up packages that
+  are no longer needed, and records each run so its package changes can be
+  reverted afterwards. Most of this README is about it.
+- `update_cleanup.sh` only removes unused and expired packages, Snap revisions
+  and Flatpak runtimes, without updating anything. See
+  [update_cleanup.sh](#update_cleanupsh) at the end.
 
 ## Requirements
 
@@ -170,3 +175,42 @@ To keep the records somewhere else, e.g. for testing, set
 ```sh
 sudo DEBIAN_UPDATE_STATE_DIR=/tmp/update-test ./debian_update_system.sh
 ```
+
+## update_cleanup.sh
+
+`update_cleanup.sh` cleans up without updating anything:
+
+1. apt packages that were installed as dependencies and are no longer needed
+   (`apt-get autoremove`), including old kernels; apt never removes the
+   running one. Their config files and data are kept.
+2. Downloaded `.deb` files in apt's cache that can no longer be downloaded
+   (`apt-get autoclean`).
+3. With `--purge-configs`: config files left behind by packages removed
+   earlier. A package's purge script can also delete its data (e.g. under
+   `/var/lib`), so this is opt-in.
+4. Disabled Snap revisions, i.e. the previous revision Snap keeps after each
+   refresh.
+5. Flatpak runtimes and extensions no installed app uses any more
+   (system-wide installs).
+
+```sh
+sudo ./update_cleanup.sh                  # show what will be removed, ask, remove it
+sudo ./update_cleanup.sh --yes            # don't ask (for cron)
+sudo ./update_cleanup.sh --purge-configs  # also purge leftover config files
+./update_cleanup.sh --dry-run             # only show what would be removed (no sudo needed)
+./update_cleanup.sh --help                # full documentation
+```
+
+Short forms: `-y` (`--yes`), `-n` (`--dry-run`), `-h` (`--help`).
+
+It lists everything it will remove and asks first; without `--yes`, a prompt
+that gets no answer counts as "no". Snap and Flatpak steps are skipped when
+they aren't installed, and a failure in them is only a warning. It refuses to
+run while `debian_update_system.sh` is updating, reverting or deleting
+backups, waits up to 5 minutes for another apt to finish, and ignores
+hang-ups once it has started removing.
+
+Its removals aren't recorded, so `debian_update_system.sh --revert` can't undo
+them. Removing disabled Snap revisions also means `snap revert`, and the Snap
+part of `debian_update_system.sh --revert`, have no older revision to go back
+to.
