@@ -7,15 +7,15 @@
 # Works on Debian, Ubuntu, Raspberry Pi OS, Linux Mint, Pop!_OS, etc.
 #
 # Usage:
-#   sudo ./debian_update_system.sh                  # update, upgrade, clean up
-#   sudo ./debian_update_system.sh --reboot         # also reboot automatically if required
-#   sudo ./debian_update_system.sh --yes            # answer yes to every prompt (for cron)
-#   sudo ./debian_update_system.sh --purge-configs  # also purge leftover config files
-#   ./debian_update_system.sh --list                # list recorded runs
-#   ./debian_update_system.sh --show [ID]           # show what a run changed (default: latest)
-#   sudo ./debian_update_system.sh --revert [ID]    # undo a run's changes (default: latest)
-#   sudo ./debian_update_system.sh --expunge-backups  # delete the backups of all runs
-#   ./debian_update_system.sh --help                # print this text
+#   sudo ./debian_update_system.sh                     # update, upgrade, clean up
+#   sudo ./debian_update_system.sh --reboot            # also reboot automatically if required
+#   sudo ./debian_update_system.sh --yes               # answer yes to every prompt (for cron)
+#   sudo ./debian_update_system.sh --purge-configs     # also purge leftover config files
+#   ./debian_update_system.sh --list                   # list recorded runs
+#   ./debian_update_system.sh --show [ID]              # show what a run changed (default: latest)
+#   sudo ./debian_update_system.sh --revert [ID]       # undo a run's changes (default: latest)
+#   sudo ./debian_update_system.sh --expunge-backups   # delete the backups of all runs
+#   ./debian_update_system.sh --help                   # print this text
 #
 # Short forms: -r (--reboot), -y (--yes), -l (--list), -h (--help). Options
 # can be combined in any order, and the run ID can come before or after them
@@ -23,8 +23,8 @@
 # --purge-configs only applies to an update.
 #
 # --yes answers yes to every confirmation prompt: the package-repair prompt and
-# the backup-problem prompt of an update, and the "Proceed?" prompt of
-# --revert. Use it for unattended runs (e.g. cron); without it, a prompt that
+# the backup-problem prompt of an update, the "Proceed?" prompt of --revert,
+# and the "Delete them?" prompt of --expunge-backups. Use it for unattended runs (e.g. cron); without it, a prompt that
 # gets no answer counts as "no".
 # --list and --show only read the run records, so they don't need sudo.
 #
@@ -35,20 +35,20 @@
 # can't run while an update or revert is running.
 #
 # What an update does, in order:
-#   0. Install dpkg-repack if it is missing (it is used for the backups).
-#   1. If an earlier install was interrupted and left packages broken, show
+#   1. Install dpkg-repack if it is missing (it is used for the backups).
+#   2. If an earlier install was interrupted and left packages broken, show
 #      what repairing them would change and ask before doing it. Declining
 #      stops the script with nothing changed.
-#   2. Record the installed packages, then repair (if agreed), refresh the
+#   3. Record the installed packages, then repair (if agreed), refresh the
 #      package lists, upgrade everything (full-upgrade), remove packages that
 #      are no longer needed, and clear apt's download cache. Removed packages
 #      keep their config files and data. With --purge-configs, config files
 #      left behind by removed packages are also purged (after being archived).
 #      Purging runs each package's purge script, which can also delete data
 #      (e.g. under /var/lib) that a revert can't bring back.
-#   3. Update Flatpak and Snap packages, if those are installed. A failure
+#   4. Update Flatpak and Snap packages, if those are installed. A failure
 #      here is reported as a warning and doesn't stop the run.
-#   4. Record what changed, then report whether a reboot is needed (and reboot
+#   5. Record what changed, then report whether a reboot is needed (and reboot
 #      if --reboot was given).
 #
 # If a package can't be backed up, or there isn't enough free disk space for
@@ -84,8 +84,8 @@
 #
 # Runs are recorded in /var/lib/debian-update-system; package backups are
 # kept for the last 5 runs (see KEEP_BACKUPS). Records made by older versions
-# of this script in /var/lib/update-system are moved there on the next update
-# or revert; until then, --list and --show read them where they are.
+# of this script in /var/lib/update-system are moved there the next time the
+# script runs as root (update, revert or --expunge-backups); until then, --list and --show read them where they are.
 # DEBIAN_UPDATE_STATE_DIR (or the older UPDATE_SYSTEM_STATE_DIR) can point
 # the records somewhere else, e.g. for testing.
 #
@@ -96,9 +96,10 @@
 #   changes.tsv              what differs between the two (see diff_states)
 #   manual-before.txt        packages that were marked as manually installed
 #   snap-*.tsv, flatpak-*.tsv  Snap revisions / Flatpak commits before and after
-#   debs/                    saved .debs, listed in debs/index.tsv (removed
-#                            once the run is older than the last 5 runs)
+#   debs/                    saved .debs, listed in debs/index.tsv
 #   config-*.tar.gz          config files of packages that were removed/purged
+#                            (debs/ and these are deleted once the run is
+#                            older than the last 5 runs with backups)
 #   status                   running, completed, failed, interrupted,
 #                            reverted or partially-reverted
 #   started, finished, reverted, kernel   timestamps and the kernel at start
@@ -107,8 +108,8 @@
 # debs/ and config-*.tar.gz can hold your edited config files (which may
 # contain passwords or keys), so only root can read them.
 #
-# The top folder also holds "lock", the PID of the update or revert that is
-# running now (if any).
+# The top folder also holds "lock", the PID of the update, revert or
+# --expunge-backups that is running now (if any).
 #
 # --help prints this whole comment block.
 #
@@ -116,8 +117,8 @@ set -euo pipefail
 
 # DEBIAN_UPDATE_STATE_DIR can point the run records somewhere else (handy for
 # testing); UPDATE_SYSTEM_STATE_DIR, its name in older versions, still works.
-# Only the newest KEEP_BACKUPS runs keep their debs/ folder, since saved
-# packages can take hundreds of MB; older runs keep their records only.
+# Only the newest KEEP_BACKUPS runs keep their backups (debs/ and config
+# archives), since saved packages can take hundreds of MB; older runs keep their records only.
 DEFAULT_STATE_DIR=/var/lib/debian-update-system
 OLD_STATE_DIR=/var/lib/update-system
 STATE_DIR=${DEBIAN_UPDATE_STATE_DIR:-${UPDATE_SYSTEM_STATE_DIR:-$DEFAULT_STATE_DIR}}
@@ -187,7 +188,8 @@ if ! command -v apt-get >/dev/null 2>&1; then
 fi
 
 # Run records made by older versions of this script, which kept them in
-# /var/lib/update-system. An update or revert (as root) moves them to the
+# /var/lib/update-system. An update, revert or --expunge-backups (as root)
+# moves them to the
 # current place; until then, --list and --show read them where they are.
 if [[ $STATE_DIR == "$DEFAULT_STATE_DIR" && -d $OLD_STATE_DIR && ! -e $STATE_DIR ]]; then
     if [[ $MODE == update || $MODE == revert || $MODE == expunge ]]; then
@@ -438,16 +440,23 @@ backup_packages_for() {
     fi
 }
 
-# Keep package backups only for the newest KEEP_BACKUPS runs (called at the
-# end of every update). Run IDs are timestamps, so sorting the folder names
-# puts the oldest first. Only debs/ is deleted; the rest of each run's record
-# is kept, so --list and --show still work for pruned runs.
+# Keep backups only for the newest KEEP_BACKUPS runs that have them (called
+# at the end of every update). Run IDs are timestamps, so sorting the folder
+# names puts the oldest first. Every run older than the oldest kept one loses
+# its debs/ folder and its config archives (which, like debs/, can hold
+# secrets and are useless for a revert without the packages). The rest of
+# each run's record is kept, so --list and --show still work for those runs.
 prune_backups() {
-    local dirs i
+    local dirs i oldest_kept id
     mapfile -t dirs < <(find "$RUNS_DIR" -mindepth 2 -maxdepth 2 -name debs -type d | LC_ALL=C sort)
-    for (( i = 0; i < ${#dirs[@]} - KEEP_BACKUPS; i++ )); do
-        rm -rf -- "${dirs[i]}"
-    done
+    (( ${#dirs[@]} > KEEP_BACKUPS )) || return 0
+    oldest_kept=$(basename -- "$(dirname -- "${dirs[${#dirs[@]} - KEEP_BACKUPS]}")")
+    while read -r id; do
+        if [[ $id < $oldest_kept ]]; then
+            rm -rf -- "$RUNS_DIR/$id/debs"
+            rm -f -- "$RUNS_DIR/$id"/config-*.tar.gz
+        fi
+    done < <(all_runs)
 }
 
 # --- Logging -----------------------------------------------------------------
@@ -1092,8 +1101,8 @@ revert_run() {
 
 # --- Locking -----------------------------------------------------------------
 
-# Only one update or revert may run at a time: two at once would mix up their
-# records and backups. The lock is a file holding the PID of the run that owns
+# Only one update, revert or --expunge-backups may run at a time: two at once
+# would mix up (or delete) each other's records and backups. The lock is a file holding the PID of the run that owns
 # it. A PID file is used rather than flock on an open file descriptor because
 # dpkg restarts services during an upgrade, and a daemon started that way
 # could inherit the descriptor and hold the lock long after this script ends.
@@ -1111,14 +1120,14 @@ lock_held() {
 take_lock() {
     mkdir -p "$RUNS_DIR"
     if lock_held; then
-        die "Another update or revert is already running (PID $(cat "$LOCK_FILE")). Wait for it to finish."
+        die "Another copy of this script is already updating, reverting or deleting backups (PID $(cat "$LOCK_FILE")). Wait for it to finish."
     fi
     # Left behind by a run that was killed: take it over.
     rm -f -- "$LOCK_FILE"
     # noclobber makes creating the file atomic, so of two copies started at
     # the same moment only one gets the lock.
     ( set -C; echo $$ > "$LOCK_FILE" ) 2>/dev/null ||
-        die "Another update or revert is already running. Wait for it to finish."
+        die "Another copy of this script is already updating, reverting or deleting backups. Wait for it to finish."
 }
 
 release_lock() {
@@ -1132,7 +1141,7 @@ release_lock() {
 if [[ $MODE == update || $MODE == revert || $MODE == expunge ]]; then
     take_lock
     trap release_lock EXIT
-    # A hang-up (e.g. a dropped SSH connection) must not stop apt or dpkg
+    # A hang-up (e.g. a dropped SSH connection) must not stop apt, dpkg or rm
     # halfway through. Ignored signals are inherited, so apt and dpkg ignore it
     # too; the output keeps going to the run's log (see start_log).
     trap '' HUP
