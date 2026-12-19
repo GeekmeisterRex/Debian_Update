@@ -153,9 +153,9 @@ reports that a reboot is needed.
 
 ## Safety
 
-- Only one update, revert or `--expunge-backups` can run at a time, and apt
-  waits up to 5 minutes for another apt (such as unattended-upgrades) to
-  finish.
+- Only one update, revert, `--expunge-backups` or `update_cleanup.sh` can
+  run at a time (they share one lock), and apt waits up to 5 minutes for
+  another apt (such as unattended-upgrades) to finish.
 - Hang-ups (e.g. a dropped SSH connection) are ignored once an update, revert
   or `--expunge-backups` has started, so apt is never cut off halfway. Output
   keeps going to the run's log.
@@ -184,8 +184,9 @@ start in the same second). Each folder holds:
 | `started`, `finished`, `reverted`, `kernel` | timestamps and the kernel at start |
 | `update.log`, `revert.log` | full output of the update and of any revert |
 
-`/var/lib/debian-update-system/lock` holds the PID of the update, revert or
-`--expunge-backups` that is running, if any.
+`/var/lib/debian-update-system/lock` holds the PID of the update, revert,
+`--expunge-backups` or `update_cleanup.sh` that is running, if any. A lock
+whose process is gone (e.g. after a crash) is taken over automatically.
 
 Older versions of the script used `/var/lib/update-system`. Those records are
 moved to the new folder the next time the script runs as root (update, revert
@@ -237,10 +238,14 @@ Short forms: `-y` (`--yes`), `-n` (`--dry-run`), `-h` (`--help`).
 
 It lists everything it will remove and asks first; without `--yes`, a prompt
 that gets no answer counts as "no". Snap and Flatpak steps are skipped when
-they aren't installed, and a failure in them is only a warning. It refuses to
-run while `debian_update_system.sh` is updating, reverting or deleting
-backups, waits up to 5 minutes for another apt to finish, and ignores
-hang-ups once it has started removing.
+they aren't installed, and a failure in them is only a warning. It shares
+`debian_update_system.sh`'s lock, so it won't run while that script is
+updating, reverting or deleting backups (and that script won't start while
+the cleanup is removing). It waits up to 5 minutes for another apt to finish,
+and ignores hang-ups once it has started removing. The plan also lists
+packages it keeps, and why: because the running kernel needs them, or
+because another installed package still refers to them. It ends by showing
+roughly how much space it freed on `/`.
 
 Its removals aren't recorded, so `debian_update_system.sh --revert` can't undo
 them. Removing disabled Snap revisions also means `snap revert`, and the Snap

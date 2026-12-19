@@ -141,8 +141,8 @@
 # debs/ and config-*.tar.gz can hold your edited config files (which may
 # contain passwords or keys), so only root can read them.
 #
-# The top folder also holds "lock", the PID of the update, revert or
-# --expunge-backups that is running now (if any).
+# The top folder also holds "lock", the PID of the update, revert,
+# --expunge-backups or update_cleanup.sh that is running now (if any).
 #
 # --help prints this whole comment block.
 #
@@ -372,7 +372,7 @@ kernel_protected_packages() {
     k=$(uname -r)
     {
         dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\n' |
-            awk -F'\t' -v suffix="-$k" '$1 !~ /^un/ && length($2) > length(suffix) &&
+            awk -F'\t' -v suffix="-$k" 'substr($1, 2, 1) != "n" && length($2) > length(suffix) &&
                 substr($2, length($2) - length(suffix) + 1) == suffix { print $2 }'
         for p in /lib/modules/"$k" /usr/lib/modules/"$k" /boot/*-"$k" /boot/firmware \
             /lib/firmware /usr/lib/firmware /usr/src/*/dkms.conf; do
@@ -875,7 +875,8 @@ run_update() {
             if ! grep -qxF "$name"$'\t'"$rev" "$RUN_DIR/snap-before.tsv"; then
                 snap remove "$name" --revision="$rev" || warn "could not remove old revision $rev of snap $name"
             fi
-        done < <(snap list --all 2>/dev/null | awk '/disabled/ { print $1, $3 }')
+        done < <({ snap list --all 2>/dev/null || true; } |
+            awk 'NR > 1 && $NF ~ /(^|,)disabled(,|$)/ { print $1, $3 }')
     fi
 
     # Record the run before the reboot check, which may reboot the machine.
@@ -1265,32 +1266,36 @@ revert_run() {
 # --- Locking -----------------------------------------------------------------
 
 # Only one update, revert or --expunge-backups may run at a time: two at once
-# would mix up (or delete) each other's records and backups. The lock is a file holding the PID of the run that owns
-# it. A PID file is used rather than flock on an open file descriptor because
+# would mix up (or delete) each other's records and backups. update_cleanup.sh
+# takes the same lock while it removes packages, since its removals would
+# otherwise end up in the middle of a run's record. The lock is a file
+# holding the PID of the process that owns it. A PID file is used rather than flock on an open file descriptor because
 # dpkg restarts services during an upgrade, and a daemon started that way
 # could inherit the descriptor and hold the lock long after this script ends.
 LOCK_FILE=$STATE_DIR/lock
 
-# True if the lock belongs to a copy of this script that is still running.
+# True if the lock belongs to a copy of this script, or to update_cleanup.sh,
+# that is still running.
 lock_held() {
-    local pid
+    local pid args
     pid=$(cat "$LOCK_FILE" 2>/dev/null) || return 1
     [[ $pid =~ ^[0-9]+$ && $pid != "$$" ]] || return 1
     # Check the command line too, in case the PID was reused after a reboot.
-    [[ $(ps -o args= -p "$pid" 2>/dev/null) == *"$(basename -- "$0")"* ]]
+    args=$(ps -o args= -p "$pid" 2>/dev/null) || return 1
+    [[ $args == *"$(basename -- "$0")"* || $args == *debian_update_system.sh* || $args == *update_cleanup.sh* ]]
 }
 
 take_lock() {
     mkdir -p "$RUNS_DIR"
     if lock_held; then
-        die "Another copy of this script is already updating, reverting or deleting backups (PID $(cat "$LOCK_FILE")). Wait for it to finish."
+        die "Another update, revert, backup deletion or update_cleanup.sh is already running (PID $(cat "$LOCK_FILE")). Wait for it to finish."
     fi
     # Left behind by a run that was killed: take it over.
     rm -f -- "$LOCK_FILE"
     # noclobber makes creating the file atomic, so of two copies started at
     # the same moment only one gets the lock.
     ( set -C; echo $$ > "$LOCK_FILE" ) 2>/dev/null ||
-        die "Another copy of this script is already updating, reverting or deleting backups. Wait for it to finish."
+        die "Another update, revert, backup deletion or update_cleanup.sh is already running. Wait for it to finish."
 }
 
 release_lock() {

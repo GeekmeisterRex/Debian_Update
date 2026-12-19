@@ -62,9 +62,11 @@
 # Before removing anything the script lists what it will remove and asks
 # (--yes answers yes; without it, a prompt that gets no answer, e.g. under
 # cron, counts as "no"). --dry-run only lists, and doesn't need sudo.
-# It refuses to run while debian_update_system.sh is updating, reverting or
-# deleting backups, and apt waits up to 5 minutes for another apt (e.g.
-# unattended-upgrades) to finish.
+# It shares debian_update_system.sh's lock: it refuses to run while that
+# script is updating, reverting or deleting backups (or another copy of this
+# one is removing), and holds the lock itself while it removes. apt waits up
+# to 5 minutes for another apt (e.g. unattended-upgrades) to finish.
+# Hang-ups (e.g. a dropped SSH connection) are ignored once removal starts.
 #
 # --help prints this whole comment block.
 #
@@ -131,13 +133,23 @@ if ! command -v apt-get >/dev/null 2>&1; then
     exit 1
 fi
 
-# Don't remove packages while debian_update_system.sh is changing them. Its
-# lock file holds the PID of the run that owns it; check that the PID still
-# belongs to that script, in case the file is stale.
-UPDATE_LOCK=${DEBIAN_UPDATE_STATE_DIR:-${UPDATE_SYSTEM_STATE_DIR:-/var/lib/debian-update-system}}/lock
-if pid=$(cat "$UPDATE_LOCK" 2>/dev/null) && [[ $pid =~ ^[0-9]+$ ]] &&
-    [[ $(ps -o args= -p "$pid" 2>/dev/null) == *debian_update_system.sh* ]]; then
-    die "debian_update_system.sh is running (PID $pid). Wait for it to finish."
+# Share debian_update_system.sh's lock, so the two never change packages at
+# the same time (removals made here would otherwise land in the middle of an
+# update's record). The lock file holds the PID of the process that owns it;
+# a PID that no longer belongs to either script is a stale lock left by a
+# killed run and is taken over. A dry run changes nothing, so it only checks.
+LOCK_FILE=${DEBIAN_UPDATE_STATE_DIR:-${UPDATE_SYSTEM_STATE_DIR:-/var/lib/debian-update-system}}/lock
+
+lock_held() {
+    local pid args
+    pid=$(cat "$LOCK_FILE" 2>/dev/null) || return 1
+    [[ $pid =~ ^[0-9]+$ && $pid != "$$" ]] || return 1
+    args=$(ps -o args= -p "$pid" 2>/dev/null) || return 1
+    [[ $args == *debian_update_system.sh* || $args == *update_cleanup.sh* || $args == *"$(basename -- "$0")"* ]]
+}
+
+if lock_held; then
+    die "debian_update_system.sh or another update_cleanup.sh is running (PID $(cat "$LOCK_FILE")). Wait for it to finish."
 fi
 
 # apt and dpkg must never stop to ask questions; wait for another apt instead
@@ -174,7 +186,7 @@ kernel_protected_packages() {
     k=$(uname -r)
     {
         dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\n' |
-            awk -F'\t' -v suffix="-$k" '$1 !~ /^un/ && length($2) > length(suffix) &&
+            awk -F'\t' -v suffix="-$k" 'substr($1, 2, 1) != "n" && length($2) > length(suffix) &&
                 substr($2, length($2) - length(suffix) + 1) == suffix { print $2 }'
         for p in /lib/modules/"$k" /usr/lib/modules/"$k" /boot/*-"$k" /boot/firmware \
             /lib/firmware /usr/lib/firmware /usr/src/*/dkms.conf; do
@@ -220,18 +232,20 @@ autoremove_list() {
 }
 
 # Check that the candidate packages given as arguments (as apt names them:
-# "name" or "name:arch") are no longer referred to by any installed package
-# that is staying. Prints one line per candidate:
+# "name" for native and "all" packages, "name:arch" for foreign ones) are no
+# longer referred to by any installed package that is staying. Prints one
+# line per candidate:
 #   remove<TAB>name
 #   keep<TAB>name<TAB>package that still refers to it
 # A reference is any Depends, Pre-Depends, Recommends or Suggests entry naming
 # the package, or a virtual package it provides; each alternative of "a | b"
-# counts. Keeping one candidate can make it refer to another, so the check is
-# repeated until nothing changes. Packages are matched by name, whatever
-# their architecture, which errs on the side of keeping them.
+# counts. Relations name packages without an architecture, so a reference to
+# "libfoo" keeps every candidate called libfoo, whatever its architecture,
+# which errs on the side of keeping. Keeping one candidate can make it refer
+# to another, so the check is repeated until nothing changes.
 check_references() {
-    dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Depends}, ${Pre-Depends}, ${Recommends}, ${Suggests}\t${Provides}\n' |
-        awk -F'\t' -v list="$(printf '%s\n' "$@")" '
+    dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Architecture}\t${Depends}, ${Pre-Depends}, ${Recommends}, ${Suggests}\t${Provides}\n' |
+        awk -F'\t' -v list="$(printf '%s\n' "$@")" -v native="$(dpkg --print-architecture)" '
         # A relation entry such as " libfoo:any (>= 1.2) " -> "libfoo".
         function clean(s) {
             gsub(/\([^)]*\)|\[[^]]*\]|<[^>]*>/, "", s)
@@ -252,23 +266,32 @@ check_references() {
             }
             return out
         }
+        # Keep every candidate in the space-separated list l, citing who.
+        function keep(l, who,   a, n, i) {
+            n = split(l, a, " ")
+            for (i = 1; i <= n; i++) {
+                if (going[a[i]]) { going[a[i]] = 0; why[a[i]] = who; changed = 1 }
+            }
+        }
         BEGIN {
             n = split(list, c, "\n")
             for (i = 1; i <= n; i++) {
                 if (c[i] == "") continue
                 base = c[i]; sub(/:.*/, "", base)
-                full[base] = c[i]
-                going[base] = 1
+                going[c[i]] = 1
+                bybase[base] = bybase[base] " " c[i]
             }
         }
-        # Every package dpkg knows that is (at least partly) installed.
+        # Every package dpkg knows that is (at least partly) installed, named
+        # the way apt names it.
         $1 != "not-installed" && $1 != "config-files" {
-            pkg[++np] = $2
-            refs[np] = names($3)
-            m = split($4, pv, ",")
+            full = ($3 == native || $3 == "all") ? $2 : $2 ":" $3
+            pkg[++np] = full
+            refs[np] = names($4)
+            m = split($5, pv, ",")
             for (j = 1; j <= m; j++) {
                 t = clean(pv[j])
-                if (t != "") providers[t] = providers[t] " " $2
+                if (t != "" && (full in going)) providers[t] = providers[t] " " full
             }
         }
         END {
@@ -276,27 +299,18 @@ check_references() {
                 changed = 0
                 for (i = 1; i <= np; i++) {
                     x = pkg[i]
-                    if (going[x]) continue
+                    # ("in" first: looking up a missing key would add it.)
+                    if ((x in going) && going[x]) continue
                     k = split(refs[i], r, " ")
                     for (j = 1; j <= k; j++) {
-                        t = r[j]
-                        if (t != x && going[t]) {
-                            going[t] = 0; why[t] = x; changed = 1
-                        }
-                        if (t in providers) {
-                            q = split(providers[t], pr, " ")
-                            for (z = 1; z <= q; z++) {
-                                if (pr[z] != x && going[pr[z]]) {
-                                    going[pr[z]] = 0; why[pr[z]] = x " (through " t ")"; changed = 1
-                                }
-                            }
-                        }
+                        if (r[j] in bybase) keep(bybase[r[j]], x)
+                        if (r[j] in providers) keep(providers[r[j]], x " (through " r[j] ")")
                     }
                 }
             } while (changed)
-            for (b in full) {
-                if (going[b]) print "remove\t" full[b]
-                else print "keep\t" full[b] "\t" why[b]
+            for (c1 in going) {
+                if (going[c1]) print "remove\t" c1
+                else print "keep\t" c1 "\t" why[c1]
             }
         }' | LC_ALL=C sort -t $'\t' -k2,2
 }
@@ -311,7 +325,9 @@ rc_list() {
 # not running (e.g. in a container); then there is nothing to list.
 snap_disabled_list() {
     if $HAVE_SNAP; then
-        { snap list --all 2>/dev/null || true; } | awk 'NR > 1 && /disabled/ { print $1, $3 }'
+        # The Notes column (the last one) reads e.g. "disabled" or "base,disabled".
+        { snap list --all 2>/dev/null || true; } |
+            awk 'NR > 1 && $NF ~ /(^|,)disabled(,|$)/ { print $1, $3 }'
     fi
 }
 
@@ -389,6 +405,17 @@ if $DRY_RUN; then
 fi
 
 confirm "Remove these?" || die "Cancelled; nothing was removed."
+
+# Take the shared lock (see lock_held). noclobber makes creating the file
+# atomic, so of two scripts starting at the same moment only one gets it.
+mkdir -p -- "$(dirname -- "$LOCK_FILE")"
+if lock_held; then
+    die "debian_update_system.sh or another update_cleanup.sh started meanwhile (PID $(cat "$LOCK_FILE")). Nothing was removed."
+fi
+rm -f -- "$LOCK_FILE"
+( set -C; echo $$ > "$LOCK_FILE" ) 2>/dev/null ||
+    die "debian_update_system.sh or another update_cleanup.sh started meanwhile. Nothing was removed."
+trap 'if [[ $(cat "$LOCK_FILE" 2>/dev/null) == "$$" ]]; then rm -f -- "$LOCK_FILE"; fi' EXIT
 
 # Free space on / before and after, in KiB, for the summary.
 free_kib() {
