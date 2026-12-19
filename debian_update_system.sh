@@ -14,6 +14,7 @@
 #   ./debian_update_system.sh --list                # list recorded runs
 #   ./debian_update_system.sh --show [ID]           # show what a run changed (default: latest)
 #   sudo ./debian_update_system.sh --revert [ID]    # undo a run's changes (default: latest)
+#   sudo ./debian_update_system.sh --expunge-backups  # delete the backups of all runs
 #   ./debian_update_system.sh --help                # print this text
 #
 # Short forms: -r (--reboot), -y (--yes), -l (--list), -h (--help). Options
@@ -26,6 +27,12 @@
 # --revert. Use it for unattended runs (e.g. cron); without it, a prompt that
 # gets no answer counts as "no".
 # --list and --show only read the run records, so they don't need sudo.
+#
+# --expunge-backups deletes the saved packages (debs/) and config archives of
+# every recorded run, to free disk space, after showing how much it will free
+# and asking (--yes skips the question). The run records stay, so --list and
+# --show still work, but none of those runs can be reverted afterwards. It
+# can't run while an update or revert is running.
 #
 # What an update does, in order:
 #   0. Install dpkg-repack if it is missing (it is used for the backups).
@@ -47,8 +54,9 @@
 # If a package can't be backed up, or there isn't enough free disk space for
 # the backups, the script asks before upgrading without them.
 #
-# Only one copy of the script can update or revert at a time. apt commands
-# wait up to 5 minutes for another apt (e.g. unattended-upgrades) to finish.
+# Only one copy of the script can update, revert or expunge backups at a
+# time. apt commands wait up to 5 minutes for another apt (e.g.
+# unattended-upgrades) to finish.
 # Hang-ups (e.g. a dropped SSH connection) are ignored once an update or
 # revert has started, so apt is never cut off halfway; the output still goes
 # to the run's log. An update stopped with Ctrl+C or an error is still
@@ -130,6 +138,7 @@ while (( $# > 0 )); do
         -y|--yes) ASSUME_YES=true ;;
         --purge-configs) PURGE_CONFIGS=true ;;
         -l|--list) MODE=list ;;
+        --expunge-backups) MODE=expunge ;;
         --show|--revert) MODE=${1#--} ;;
         -h|--help)
             # Print the comment block at the top of this file (up to the first
@@ -167,7 +176,7 @@ fi
 # --- Pre-flight checks -------------------------------------------------------
 
 # --list and --show only read the run records, so they don't need root.
-if [[ $MODE == update || $MODE == revert ]] && [[ $EUID -ne 0 ]]; then
+if [[ $MODE == update || $MODE == revert || $MODE == expunge ]] && [[ $EUID -ne 0 ]]; then
     echo "This must be run as root. Try: sudo $0 ${ORIG_ARGS[*]}" >&2
     exit 1
 fi
@@ -181,7 +190,7 @@ fi
 # /var/lib/update-system. An update or revert (as root) moves them to the
 # current place; until then, --list and --show read them where they are.
 if [[ $STATE_DIR == "$DEFAULT_STATE_DIR" && -d $OLD_STATE_DIR && ! -e $STATE_DIR ]]; then
-    if [[ $MODE == update || $MODE == revert ]]; then
+    if [[ $MODE == update || $MODE == revert || $MODE == expunge ]]; then
         mv -- "$OLD_STATE_DIR" "$STATE_DIR"
         echo "Moved the run records from $OLD_STATE_DIR to $STATE_DIR."
     else
@@ -775,7 +784,7 @@ list_runs() {
             read -r changed installed removed < <(awk -F'\t' '{ n[$1]++ }
                 END { print n["changed"] + 0, n["installed"] + 0, n["removed"] + 0 }' "$RUNS_DIR/$id/changes.tsv")
         fi
-        if [[ -d $RUNS_DIR/$id/debs ]]; then backups=kept; else backups=pruned; fi
+        if [[ -d $RUNS_DIR/$id/debs ]]; then backups=kept; else backups=deleted; fi
         printf '%-17s  %-18s  %7s  %9s  %7s  %s\n' "$id" "$(run_status "$id")" "$changed" "$installed" "$removed" "$backups"
     done < <(all_runs)
 }
@@ -819,6 +828,29 @@ show_run() {
         diff_states "$dir/flatpak-before.tsv" "$dir/flatpak-after.tsv" |
             awk -F'\t' '{ print "  flatpak    " $2 " " substr($3, 1, 12) " -> " substr($4, 1, 12) }'
     fi
+}
+
+# --- Expunge backups ---------------------------------------------------------
+
+# --expunge-backups: delete the saved packages (debs/) and config archives of
+# every recorded run. The rest of each run's record is kept, so --list and
+# --show still work, but no run can be reverted afterwards.
+expunge_backups() {
+    local targets=() runs size
+    mapfile -t targets < <(find "$RUNS_DIR" -mindepth 2 -maxdepth 2 \
+        \( -name debs -type d -o -name 'config-*.tar.gz' -type f \) 2>/dev/null | LC_ALL=C sort)
+    if (( ${#targets[@]} == 0 )); then
+        echo "No backups to delete."
+        return 0
+    fi
+    runs=$(printf '%s\n' "${targets[@]}" | xargs -d '\n' -n 1 dirname | sort -u | wc -l)
+    size=$(du -sch -- "${targets[@]}" | tail -n 1 | cut -f 1)
+    step "Deleting the backups of all recorded runs"
+    echo "$runs run(s) have backups, $size in total."
+    echo "Afterwards none of these runs can be reverted; --list and --show still work."
+    confirm "Delete them?" || die "Cancelled; nothing was deleted."
+    rm -rf -- "${targets[@]}"
+    echo "Deleted $size of backups from $runs run(s)."
 }
 
 # --- Revert ------------------------------------------------------------------
@@ -914,7 +946,7 @@ revert_run() {
         echo "No backup is available for these packages, so run $RUN_ID can't be reverted:" >&2
         printf '  %s\n' "${missing[@]}" >&2
         if [[ ! -d $dir/debs ]]; then
-            die "This run's backups were deleted: only the last $KEEP_BACKUPS runs keep them."
+            die "This run's backups were deleted: only the last $KEEP_BACKUPS runs keep them, and --expunge-backups deletes them all."
         else
             die "They couldn't be saved during the update; see the warnings in $dir/update.log"
         fi
@@ -1097,7 +1129,7 @@ release_lock() {
 
 # --- Main --------------------------------------------------------------------
 
-if [[ $MODE == update || $MODE == revert ]]; then
+if [[ $MODE == update || $MODE == revert || $MODE == expunge ]]; then
     take_lock
     trap release_lock EXIT
     # A hang-up (e.g. a dropped SSH connection) must not stop apt or dpkg
@@ -1110,6 +1142,7 @@ fi
 case "$MODE" in
     update) run_update ;;
     list) list_runs ;;
+    expunge) expunge_backups ;;
     show) show_run ;;
     revert) revert_run ;;
 esac

@@ -24,6 +24,7 @@ sudo ./debian_update_system.sh --purge-configs  # also purge leftover config fil
 ./debian_update_system.sh --list                # list recorded runs
 ./debian_update_system.sh --show [ID]           # show what a run changed (default: latest)
 sudo ./debian_update_system.sh --revert [ID]    # undo a run's changes (default: latest)
+sudo ./debian_update_system.sh --expunge-backups  # delete the backups of all runs
 ./debian_update_system.sh --help                # full documentation
 ```
 
@@ -85,9 +86,19 @@ version (from apt's cache, the archive, or rebuilt with `dpkg-repack`).
 Backups are kept for the last 5 runs. Older runs keep their records, so
 `--list` and `--show` still work, but they can no longer be reverted.
 
+## Deleting backups
+
+`sudo ./debian_update_system.sh --expunge-backups` deletes the saved packages
+and config archives of every recorded run, to free disk space. It shows how
+many runs have backups and how much space they take, and asks before deleting
+(`--yes` skips the question). The run records stay, so `--list` and `--show`
+still work and `--list` shows their backups as `deleted`, but none of those
+runs can be reverted afterwards. It can't run while an update or revert is
+running.
+
 ## Safety
 
-- Only one update or revert can run at a time, and apt waits up to 5 minutes
+- Only one update, revert or backup deletion can run at a time, and apt waits up to 5 minutes
   for another apt (such as unattended-upgrades) to finish.
 - Hang-ups (e.g. a dropped SSH connection) are ignored once an update or
   revert has started, so apt is never cut off halfway. Output keeps going to
