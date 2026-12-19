@@ -104,9 +104,8 @@ version (from apt's cache, the archive, or rebuilt with `dpkg-repack`).
 - A revert is all or nothing: it checks that every backup exists and simulates
   the whole change with apt first, and changes nothing if either fails.
 - Runs must be reverted newest first.
-- The running kernel's packages (`linux-image-<version>`,
-  `linux-modules-<version>`, ... for the version in `uname -r`) are never
-  removed; the script prints how to remove them after a reboot.
+- Packages the running kernel needs (see [The running kernel](#the-running-kernel))
+  are never removed; the script prints how to remove them after a reboot.
 - Manual/automatic install marks are restored.
 - If a revert fails partway, the run is marked `partially-reverted` and
   `--revert` can be run again.
@@ -127,6 +126,30 @@ and config archives of every recorded run, to free disk space. It shows how
 many runs have backups and how much space they take, and asks before deleting
 (`--yes` skips the question). The run records stay, so `--list` and `--show`
 still work, but none of those runs can be reverted afterwards.
+
+## The running kernel
+
+Neither script ever removes or purges a package the running kernel needs:
+
+- packages named after its release (`uname -r`), such as
+  `linux-image-<release>`, `linux-modules-<release>`,
+  `linux-modules-extra-<release>` and `linux-headers-<release>`;
+- packages that own its modules (`/lib/modules/<release>`), its files in
+  `/boot`, the Raspberry Pi kernel images in `/boot/firmware`, or firmware
+  (`/lib/firmware`), which the kernel loads while it runs;
+- DKMS packages, since removing one deletes its module from the running
+  kernel too.
+
+`autoremove` is told never to choose them (on top of apt's own protection of
+the running kernel), `--purge-configs` leaves their config files alone, and
+before every step that can remove packages (repair, upgrade, autoremove,
+revert, and the removals of `update_cleanup.sh`) apt's plan is simulated; if it
+would remove one of them, the script stops that step with nothing changed.
+`update_cleanup.sh` lists them as kept.
+
+Upgrading a package of the running kernel in place, as Raspberry Pi OS does
+with its kernel packages, is still allowed, as with plain apt; the update then
+reports that a reboot is needed.
 
 ## Safety
 
@@ -182,7 +205,9 @@ sudo DEBIAN_UPDATE_STATE_DIR=/tmp/update-test ./debian_update_system.sh
 
 1. apt packages that were installed as dependencies and are no longer needed
    (the ones `apt-get autoremove` would remove), including old kernels; apt
-   never removes the running one. Their config files and data are kept.
+   never removes the running one, and neither does the script (see
+   [The running kernel](#the-running-kernel)). Their config files and data
+   are kept.
    Each one is double-checked first: it is only removed if no other installed
    package that stays installed still refers to it, by name or through a
    virtual package it provides, in any Depends, Pre-Depends, Recommends or

@@ -69,6 +69,21 @@
 # If a package can't be backed up, or there isn't enough free disk space for
 # the backups, the script asks before upgrading without them.
 #
+# The running kernel is protected. The packages it needs are: every package
+# named after its release ("uname -r"), such as linux-image-<release>,
+# linux-modules-<release>, linux-modules-extra-<release> and
+# linux-headers-<release>; every package that owns its modules
+# (/lib/modules/<release>), its files in /boot, the Raspberry Pi kernel
+# images in /boot/firmware, or firmware (/lib/firmware); and every DKMS
+# package (removing one deletes its module from the running kernel too).
+# None of them is ever removed: autoremove is told never to choose them (on
+# top of apt's own protection of the running kernel), --purge-configs leaves
+# their config files alone, and before the repair, the upgrade, the
+# autoremove and a revert, apt's plan is simulated and the step is stopped,
+# with nothing changed, if it would remove one. Upgrading a package of the
+# running kernel in place (as Raspberry Pi OS does with its kernel packages)
+# is allowed, like apt does; the reboot check then asks for a reboot.
+#
 # Only one copy of the script can update, revert or expunge backups at a
 # time. apt commands wait up to 5 minutes for another apt (e.g.
 # unattended-upgrades) to finish. Hang-ups (e.g. a dropped SSH connection)
@@ -88,11 +103,10 @@
 #
 # A revert is all or nothing: it first checks that every package has a backup
 # and simulates the whole change with apt, and changes nothing if either
-# fails. Runs must be reverted newest first. The running kernel's packages
-# (linux-image-<version>, linux-modules-<version>, ... for the version in
-# "uname -r") are never removed (the script prints how to remove them after
-# a reboot), and manual/
-# automatic install marks are put back as they were. If a revert fails
+# fails. Runs must be reverted newest first. Packages the running kernel
+# needs (see below) are never removed (the script prints how to remove them
+# after a reboot), and manual/automatic install marks are put back as they
+# were. If a revert fails
 # partway, the run is marked partially-reverted and --revert can be run
 # again. Snap and Flatpak are rolled back on a best-effort basis: a snap can
 # only go back to a revision still on disk, and a Flatpak commit only while
@@ -339,6 +353,72 @@ apt_name() {
         all|"$NATIVE_ARCH") echo "${1%:*}" ;;
         *) echo "$1" ;;
     esac
+}
+
+# --- Running kernel ----------------------------------------------------------
+
+# Names (without ":arch") of the packages the running kernel needs, sorted,
+# one per line. Nothing this script does may remove any of them:
+#   - packages named after the running kernel's release ("uname -r"), such as
+#     linux-image-<release>, linux-modules-<release>,
+#     linux-modules-extra-<release> and linux-headers-<release>;
+#   - packages that own the running kernel's modules (/lib/modules/<release>),
+#     its files in /boot, the Raspberry Pi kernel images in /boot/firmware, or
+#     firmware (/lib/firmware), which the kernel loads while it runs;
+#   - DKMS packages (they own /usr/src/*/dkms.conf): removing one deletes the
+#     module it built from every kernel, the running one included.
+kernel_protected_packages() {
+    local k p paths=()
+    k=$(uname -r)
+    {
+        dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\n' |
+            awk -F'\t' -v suffix="-$k" '$1 !~ /^un/ && length($2) > length(suffix) &&
+                substr($2, length($2) - length(suffix) + 1) == suffix { print $2 }'
+        for p in /lib/modules/"$k" /usr/lib/modules/"$k" /boot/*-"$k" /boot/firmware \
+            /lib/firmware /usr/lib/firmware /usr/src/*/dkms.conf; do
+            if [[ -e $p ]]; then
+                paths+=("$p")
+            fi
+        done
+        if (( ${#paths[@]} > 0 )); then
+            # "pkg1, pkg2:arch: /path"; "diversion by ..." lines are skipped.
+            { dpkg -S -- "${paths[@]}" 2>/dev/null || true; } |
+                awk '!/^diversion / {
+                    sub(/: \/.*/, ""); n = split($0, a, ", ")
+                    for (i = 1; i <= n; i++) { sub(/:.*/, "", a[i]); print a[i] }
+                }'
+        fi
+    } | LC_ALL=C sort -u
+}
+
+# Of the package names on stdin ("name" or "name:arch"), print the ones the
+# running kernel needs (see kernel_protected_packages; KERNEL_PKGS must be set).
+only_kernel_packages() {
+    awk '{ sub(/:.*/, ""); print }' | LC_ALL=C sort -u |
+        LC_ALL=C comm -12 - <(printf '%s\n' "${KERNEL_PKGS[@]}")
+}
+
+# Stop if "apt-get <args>" would remove or purge a package the running kernel
+# needs. Checked with a simulation before the real command runs.
+guard_kernel() {
+    local hits
+    hits=$( { apt-get -s "${APT_OPTS[@]}" "$@" 2>/dev/null || true; } |
+        awk '/^(Remv|Purg) / { print $2 }' | only_kernel_packages | paste -sd ' ')
+    if [[ -n $hits ]]; then
+        die "apt-get $* would remove packages the running kernel ($(uname -r)) needs: $hits. Nothing was changed at this step."
+    fi
+}
+
+# apt options that stop "autoremove" from ever choosing the packages the
+# running kernel needs, on top of apt's own protection of the running kernel.
+# APT::NeverAutoRemove takes regular expressions, so "." and "+" in package
+# names are escaped.
+keep_kernel_opts() {
+    local p
+    KEEP_KERNEL_OPTS=()
+    for p in "${KERNEL_PKGS[@]}"; do
+        KEEP_KERNEL_OPTS+=(-o "APT::NeverAutoRemove::=^$(sed 's/[.+]/\\&/g' <<<"$p")\$")
+    done
 }
 
 # --- Backups -----------------------------------------------------------------
@@ -608,8 +688,10 @@ record_after() {
 # record the current state, then repair, upgrade and clean up, backing up
 # everything that changes so the run can be reverted.
 run_update() {
-    local rc_pkgs name rev audit fixes repair_needed=false
+    local rc_pkgs name rev audit fixes kernel_rc repair_needed=false
     NATIVE_ARCH=$(dpkg --print-architecture)
+    mapfile -t KERNEL_PKGS < <(kernel_protected_packages)
+    keep_kernel_opts
     KERNEL_SUMS_BEFORE=$(kernel_image_sums)
 
     # Package repair can install or remove packages before any upgrade
@@ -711,6 +793,7 @@ run_update() {
     if $repair_needed; then
         step "Repairing interrupted package installs"
         dpkg --configure -a
+        guard_kernel --fix-broken install
         backup_packages_for --fix-broken install
         apt-get "${APT_OPTS[@]}" --fix-broken install
 
@@ -732,13 +815,16 @@ run_update() {
     fi
 
     step "Upgrading installed packages (including dependency changes)"
+    guard_kernel full-upgrade
     apt-get "${APT_OPTS[@]}" full-upgrade
 
     # A plain remove (not --purge) keeps each package's config files and data,
     # so a revert that reinstalls the package finds them where they were.
+    # KEEP_KERNEL_OPTS keeps everything the running kernel needs out of it.
     step "Removing packages that are no longer needed"
-    backup_packages_for autoremove
-    apt-get "${APT_OPTS[@]}" autoremove
+    guard_kernel "${KEEP_KERNEL_OPTS[@]}" autoremove
+    backup_packages_for "${KEEP_KERNEL_OPTS[@]}" autoremove
+    apt-get "${APT_OPTS[@]}" "${KEEP_KERNEL_OPTS[@]}" autoremove
 
     # Removed packages stay listed as "rc" (removed, config files remain).
     # Purging them is opt-in: a package's purge script can delete more than
@@ -748,6 +834,13 @@ run_update() {
         step "Purging leftover config files from removed packages"
         mapfile -t rc_pkgs < <(dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\n' |
             awk -F'\t' '$1 ~ /^rc/ { print $2 }')
+        # Leftovers of the running kernel's packages stay: purging them could
+        # delete files under its /lib/modules/<release> or /boot.
+        kernel_rc=$(printf '%s\n' "${rc_pkgs[@]}" | only_kernel_packages | paste -sd ' ')
+        if [[ -n $kernel_rc ]]; then
+            echo "Keeping the config files of $kernel_rc (the running kernel needs them)."
+            mapfile -t rc_pkgs < <(printf '%s\n' "${rc_pkgs[@]}" | grep -vxF -f <(printf '%s\n' "${KERNEL_PKGS[@]}") || true)
+        fi
         if (( ${#rc_pkgs[@]} > 0 )); then
             backup_conffiles "${rc_pkgs[@]}"
             apt-get "${APT_OPTS[@]}" purge "${rc_pkgs[@]}"
@@ -976,6 +1069,11 @@ revert_run() {
     # any of them would take the running kernel's modules (or the kernel
     # itself, through dependencies) away, so all of them are kept.
     running_kernel=$(uname -r)
+    mapfile -t KERNEL_PKGS < <(kernel_protected_packages)
+    local -A kernel_set=()
+    for name in "${KERNEL_PKGS[@]}"; do
+        kernel_set[$name]=1
+    done
 
     while IFS=$'\t' read -r kind key old new; do
         cur=${current[$key]:-}
@@ -986,7 +1084,7 @@ revert_run() {
             # kernel is reported with the command to remove it after a reboot.
             if [[ -z $cur ]]; then
                 continue
-            elif [[ ${key%:*} == linux-*-"$running_kernel" ]]; then
+            elif [[ ${key%:*} == linux-*-"$running_kernel" || -n ${kernel_set[${key%:*}]:-} ]]; then
                 kept+=("$key")
             else
                 removes+=("$(apt_name "$key")-")
@@ -1042,6 +1140,7 @@ revert_run() {
             apt-get -s "${APT_OPTS[@]}" install --allow-downgrades "${debs[@]}" "${removes[@]}" 2>&1 | tail -n 20 >&2
             die "apt cannot apply this revert cleanly; nothing was changed."
         fi
+        guard_kernel install --allow-downgrades "${debs[@]}" "${removes[@]}"
     fi
 
     # Nothing has been changed up to this point.

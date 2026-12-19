@@ -30,6 +30,8 @@
 #      listed with the package that refers to them. Exactly the checked
 #      packages are then removed; if apt would remove anything else, the
 #      script stops before removing anything.
+#      Packages the running kernel needs (see below) are never removed,
+#      whatever apt suggests; they are listed as kept.
 #   2. Downloaded .deb files in apt's cache that can no longer be downloaded
 #      ("apt-get autoclean"), i.e. expired versions.
 #   3. With --purge-configs: config files left behind by packages removed
@@ -41,6 +43,16 @@
 #      back to.
 #   5. Flatpak runtimes and extensions that no installed app uses any more
 #      ("flatpak uninstall --unused", system-wide installs only).
+#
+# The running kernel is protected: nothing it needs is removed or purged. The packages it needs are: every package
+# named after its release ("uname -r"), such as linux-image-<release>,
+# linux-modules-<release>, linux-modules-extra-<release> and
+# linux-headers-<release>; every package that owns its modules
+# (/lib/modules/<release>), its files in /boot, the Raspberry Pi kernel
+# images in /boot/firmware, or firmware (/lib/firmware); and every DKMS
+# package (removing one deletes its module from the running kernel too).
+# Before every apt removal, apt's plan is simulated, and the script stops
+# with nothing removed if it would touch one of them.
 #
 # Nothing is installed or upgraded, and none of this is recorded for
 # debian_update_system.sh --revert: removals made here can't be undone by it.
@@ -144,6 +156,60 @@ HAVE_SNAP=false
 HAVE_FLATPAK=false
 command -v snap >/dev/null 2>&1 && HAVE_SNAP=true
 command -v flatpak >/dev/null 2>&1 && HAVE_FLATPAK=true
+
+# --- Running kernel ----------------------------------------------------------
+
+# Names (without ":arch") of the packages the running kernel needs, sorted,
+# one per line. Nothing this script does may remove any of them:
+#   - packages named after the running kernel's release ("uname -r"), such as
+#     linux-image-<release>, linux-modules-<release>,
+#     linux-modules-extra-<release> and linux-headers-<release>;
+#   - packages that own the running kernel's modules (/lib/modules/<release>),
+#     its files in /boot, the Raspberry Pi kernel images in /boot/firmware, or
+#     firmware (/lib/firmware), which the kernel loads while it runs;
+#   - DKMS packages (they own /usr/src/*/dkms.conf): removing one deletes the
+#     module it built from every kernel, the running one included.
+kernel_protected_packages() {
+    local k p paths=()
+    k=$(uname -r)
+    {
+        dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\n' |
+            awk -F'\t' -v suffix="-$k" '$1 !~ /^un/ && length($2) > length(suffix) &&
+                substr($2, length($2) - length(suffix) + 1) == suffix { print $2 }'
+        for p in /lib/modules/"$k" /usr/lib/modules/"$k" /boot/*-"$k" /boot/firmware \
+            /lib/firmware /usr/lib/firmware /usr/src/*/dkms.conf; do
+            if [[ -e $p ]]; then
+                paths+=("$p")
+            fi
+        done
+        if (( ${#paths[@]} > 0 )); then
+            # "pkg1, pkg2:arch: /path"; "diversion by ..." lines are skipped.
+            { dpkg -S -- "${paths[@]}" 2>/dev/null || true; } |
+                awk '!/^diversion / {
+                    sub(/: \/.*/, ""); n = split($0, a, ", ")
+                    for (i = 1; i <= n; i++) { sub(/:.*/, "", a[i]); print a[i] }
+                }'
+        fi
+    } | LC_ALL=C sort -u
+}
+
+# Of the package names on stdin ("name" or "name:arch"), print the ones the
+# running kernel needs (see kernel_protected_packages; KERNEL_PKGS must be set).
+only_kernel_packages() {
+    awk '{ sub(/:.*/, ""); print }' | LC_ALL=C sort -u |
+        LC_ALL=C comm -12 - <(printf '%s\n' "${KERNEL_PKGS[@]}")
+}
+
+# Stop if "apt-get <args>" would remove or purge a package the running kernel
+# needs. Checked with a simulation before the real command runs.
+guard_kernel() {
+    local hits
+    hits=$( { apt-get -s "${APT_OPTS[@]}" "$@" 2>/dev/null || true; } |
+        awk '/^(Remv|Purg) / { print $2 }' | only_kernel_packages | paste -sd ' ')
+    if [[ -n $hits ]]; then
+        die "apt-get $* would remove packages the running kernel ($(uname -r)) needs: $hits. Nothing was changed at this step."
+    fi
+}
 
 # --- What would be removed ---------------------------------------------------
 
@@ -249,7 +315,18 @@ snap_disabled_list() {
     fi
 }
 
-mapfile -t CANDIDATES < <(autoremove_list)
+mapfile -t KERNEL_PKGS < <(kernel_protected_packages)
+mapfile -t ALL_CANDIDATES < <(autoremove_list)
+# Whatever the running kernel needs is never a candidate, whatever apt says.
+CANDIDATES=()
+KERNEL_KEPT=()
+for name in "${ALL_CANDIDATES[@]}"; do
+    if [[ -n $(printf '%s\n' "$name" | only_kernel_packages) ]]; then
+        KERNEL_KEPT+=("$name")
+    else
+        CANDIDATES+=("$name")
+    fi
+done
 AUTOREMOVE=()
 KEPT=()
 if (( ${#CANDIDATES[@]} > 0 )); then
@@ -263,7 +340,9 @@ if (( ${#CANDIDATES[@]} > 0 )); then
 fi
 RC=()
 if $PURGE_CONFIGS; then
-    mapfile -t RC < <(rc_list)
+    # Leftovers of the running kernel's packages stay: purging them could
+    # delete files under its /lib/modules/<release> or /boot.
+    mapfile -t RC < <(rc_list | grep -vxF -f <(printf '%s\n' "${KERNEL_PKGS[@]}" "") || true)
 fi
 mapfile -t SNAPS < <(snap_disabled_list)
 
@@ -273,6 +352,10 @@ if (( ${#AUTOREMOVE[@]} > 0 )); then
     printf '  %s\n' "${AUTOREMOVE[@]}"
 else
     echo "apt packages no longer needed: none"
+fi
+if (( ${#KERNEL_KEPT[@]} > 0 )); then
+    echo "Kept because the running kernel ($(uname -r)) needs them (${#KERNEL_KEPT[@]}):"
+    printf '  %s\n' "${KERNEL_KEPT[@]}"
 fi
 if (( ${#KEPT[@]} > 0 )); then
     echo "Kept because another installed package still refers to them (${#KEPT[@]}):"
@@ -332,6 +415,7 @@ if (( ${#AUTOREMOVE[@]} > 0 )); then
         printf '  %s\n' "${EXTRA[@]}" >&2
         die "Stopped: removing these packages would take others with them. Nothing was removed."
     fi
+    guard_kernel remove "${AUTOREMOVE[@]}"
     apt-get "${APT_OPTS[@]}" remove "${AUTOREMOVE[@]}"
 fi
 
@@ -340,6 +424,7 @@ apt-get "${APT_LOCK[@]}" autoclean
 
 if $PURGE_CONFIGS && (( ${#RC[@]} > 0 )); then
     step "Purging leftover config files of removed packages"
+    guard_kernel purge "${RC[@]}"
     apt-get "${APT_OPTS[@]}" purge "${RC[@]}"
 fi
 
