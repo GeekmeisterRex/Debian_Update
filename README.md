@@ -9,7 +9,8 @@ afterwards.
 
 - A Debian-based system with `apt-get` and `dpkg` (apt 1.9.11 or newer for the
   apt lock wait; Debian 11+ and Ubuntu 20.04+ have it).
-- Root for updates and reverts. `--list` and `--show` work without sudo.
+- Root for updates, reverts and `--expunge-backups`. `--list` and `--show`
+  work without sudo.
 - Free disk space for the backups: a few hundred MB per run is typical
   (177 packages took about 250 MB in testing).
 - `dpkg-repack` is installed automatically on the first run.
@@ -17,21 +18,24 @@ afterwards.
 ## Usage
 
 ```sh
-sudo ./debian_update_system.sh                  # update, upgrade, clean up
-sudo ./debian_update_system.sh --reboot         # also reboot automatically if required
-sudo ./debian_update_system.sh --yes            # answer yes to every prompt (for cron)
-sudo ./debian_update_system.sh --purge-configs  # also purge leftover config files
-./debian_update_system.sh --list                # list recorded runs
-./debian_update_system.sh --show [ID]           # show what a run changed (default: latest)
-sudo ./debian_update_system.sh --revert [ID]    # undo a run's changes (default: latest)
-./debian_update_system.sh --help                # full documentation
+sudo ./debian_update_system.sh                      # update, upgrade, clean up
+sudo ./debian_update_system.sh --reboot             # also reboot automatically if required
+sudo ./debian_update_system.sh --yes                # answer yes to every prompt (for cron)
+sudo ./debian_update_system.sh --purge-configs      # also purge leftover config files
+./debian_update_system.sh --list                    # list recorded runs
+./debian_update_system.sh --show [ID]               # show what a run changed (default: latest)
+sudo ./debian_update_system.sh --revert [ID]        # undo a run's changes (default: latest)
+sudo ./debian_update_system.sh --expunge-backups    # delete the backups of all runs
+./debian_update_system.sh --help                    # full documentation
 ```
 
 Short forms: `-r` (`--reboot`), `-y` (`--yes`), `-l` (`--list`), `-h`
 (`--help`). Options can be combined in any order, and a run ID (as shown by
 `--list`, e.g. `20261028-203803`) can come before or after them.
 
-Without `--yes`, a prompt that gets no answer (e.g. under cron) counts as
+`--yes` answers every confirmation prompt: package repair and backup problems
+during an update, the revert's "Proceed?", and `--expunge-backups`' "Delete
+them?". Without `--yes`, a prompt that gets no answer (e.g. under cron) counts as
 "no", so nothing risky happens unattended. Example root crontab entry for a
 weekly unattended update, with the script copied to `/usr/local/sbin`:
 
@@ -82,12 +86,23 @@ version (from apt's cache, the archive, or rebuilt with `dpkg-repack`).
   back to a revision still on disk, and a Flatpak commit only while its remote
   still offers it.
 
-Backups are kept for the last 5 runs. Older runs keep their records, so
-`--list` and `--show` still work, but they can no longer be reverted.
+Backups (saved packages and config archives) are kept for the last 5 runs.
+Older runs keep their records, so `--list` and `--show` still work, but they
+can no longer be reverted.
+
+## Deleting backups
+
+`sudo ./debian_update_system.sh --expunge-backups` deletes the saved packages
+and config archives of every recorded run, to free disk space. It shows how
+many runs have backups and how much space they take, and asks before deleting
+(`--yes` skips the question). The run records stay, so `--list` and `--show`
+still work and `--list` shows their backups as `deleted`, but none of those
+runs can be reverted afterwards. It can't run while an update or revert is
+running.
 
 ## Safety
 
-- Only one update or revert can run at a time, and apt waits up to 5 minutes
+- Only one update, revert or backup deletion can run at a time, and apt waits up to 5 minutes
   for another apt (such as unattended-upgrades) to finish.
 - Hang-ups (e.g. a dropped SSH connection) are ignored once an update or
   revert has started, so apt is never cut off halfway. Output keeps going to
@@ -117,7 +132,8 @@ start in the same second). Each folder holds:
 | `update.log`, `revert.log` | full output of the update and of any revert |
 
 Older versions of the script used `/var/lib/update-system`. Those records are
-moved to the new folder on the next update or revert, and `--list` and
+moved to the new folder the next time the script runs as root (update, revert
+or `--expunge-backups`), and `--list` and
 `--show` read them where they are until then.
 
 To keep the records somewhere else, e.g. for testing, set
