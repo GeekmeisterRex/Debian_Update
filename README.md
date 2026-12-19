@@ -1,2 +1,128 @@
 # Debian_Update
-Update and Upgrade Debian Based Distributions
+
+`debian_update_system.sh` fully updates a Debian-based system (Debian, Ubuntu,
+Raspberry Pi OS, Linux Mint, Pop!_OS, ...), cleans up packages that are no
+longer needed, and records each run so its package changes can be reverted
+afterwards.
+
+## Requirements
+
+- A Debian-based system with `apt-get` and `dpkg` (apt 1.9.11 or newer for the
+  apt lock wait; Debian 11+ and Ubuntu 20.04+ have it).
+- Root for updates and reverts. `--list` and `--show` work without sudo.
+- Free disk space for the backups: a few hundred MB per run is typical
+  (177 packages took about 250 MB in testing).
+- `dpkg-repack` is installed automatically on the first run.
+
+## Usage
+
+```sh
+sudo ./debian_update_system.sh                  # update, upgrade, clean up
+sudo ./debian_update_system.sh --reboot         # also reboot automatically if required
+sudo ./debian_update_system.sh --yes            # answer yes to every prompt (for cron)
+sudo ./debian_update_system.sh --purge-configs  # also purge leftover config files
+./debian_update_system.sh --list                # list recorded runs
+./debian_update_system.sh --show [ID]           # show what a run changed (default: latest)
+sudo ./debian_update_system.sh --revert [ID]    # undo a run's changes (default: latest)
+./debian_update_system.sh --help                # full documentation
+```
+
+Short forms: `-r` (`--reboot`), `-y` (`--yes`), `-l` (`--list`), `-h`
+(`--help`). Options can be combined in any order, and a run ID (as shown by
+`--list`, e.g. `20261028-203803`) can come before or after them.
+
+Without `--yes`, a prompt that gets no answer (e.g. under cron) counts as
+"no", so nothing risky happens unattended. Example root crontab entry for a
+weekly unattended update, with the script copied to `/usr/local/sbin`:
+
+```cron
+0 4 * * 0  /usr/local/sbin/debian_update_system.sh --yes --reboot
+```
+
+## What an update does
+
+1. Installs `dpkg-repack` if it is missing.
+2. If an earlier install left packages broken, shows what repairing them would
+   change and asks first. Declining stops with nothing changed.
+3. Records the installed packages, then repairs (if agreed), refreshes the
+   package lists, backs up and upgrades everything (`full-upgrade`), removes
+   packages that are no longer needed (`autoremove`), and clears apt's
+   download cache.
+4. Updates Flatpak and Snap packages if they are installed. A failure there is
+   only a warning.
+5. Records what changed and reports whether a reboot is needed (rebooting if
+   `--reboot` was given).
+
+Removed packages keep their config files and data. `--purge-configs` also
+purges config files left behind by removed packages. They are archived first,
+but a package's purge script can delete other data (e.g. under `/var/lib`)
+that a revert can't bring back.
+
+If a package can't be backed up, or there isn't enough free disk space for the
+backups, the script asks before upgrading without them.
+
+## Reverting
+
+Debian repositories only keep the newest version of each package, so before
+upgrading or removing anything the script saves a `.deb` of the installed
+version (from apt's cache, the archive, or rebuilt with `dpkg-repack`).
+`--revert` reinstalls those and removes what the run added.
+
+- A revert is all or nothing: it checks that every backup exists and simulates
+  the whole change with apt first, and changes nothing if either fails.
+- Runs must be reverted newest first.
+- The running kernel is never removed; the script prints how to remove it
+  after a reboot.
+- Manual/automatic install marks are restored.
+- If a revert fails partway, the run is marked `partially-reverted` and
+  `--revert` can be run again.
+- The next update upgrades the reverted packages again. The script prints the
+  `apt-mark hold` command to prevent that.
+- Snap and Flatpak are rolled back on a best-effort basis: a snap can only go
+  back to a revision still on disk, and a Flatpak commit only while its remote
+  still offers it.
+
+Backups are kept for the last 5 runs. Older runs keep their records, so
+`--list` and `--show` still work, but they can no longer be reverted.
+
+## Safety
+
+- Only one update or revert can run at a time, and apt waits up to 5 minutes
+  for another apt (such as unattended-upgrades) to finish.
+- Hang-ups (e.g. a dropped SSH connection) are ignored once an update or
+  revert has started, so apt is never cut off halfway. Output keeps going to
+  the run's log.
+- An update stopped with Ctrl+C or an error is recorded as `failed` and can be
+  reverted. One killed outright (kill -9, power cut) stays `running`;
+  `--revert` records what it changed (as `interrupted`) and undoes it.
+- Saved packages and config archives can contain your edited config files, so
+  only root can read them.
+
+## Run records
+
+Runs are recorded in `/var/lib/debian-update-system/runs/<RUN_ID>/`. The run
+ID is the start time (`YYYYmmdd-HHMMSS`, plus `-2`, `-3`, ... if two runs
+start in the same second). Each folder holds:
+
+| File | Contents |
+| --- | --- |
+| `before.tsv`, `after.tsv` | installed packages (`name:arch<TAB>version`) |
+| `changes.tsv` | what differs between the two |
+| `manual-before.txt` | packages marked as manually installed |
+| `snap-*.tsv`, `flatpak-*.tsv` | Snap revisions / Flatpak commits before and after |
+| `debs/` | saved `.deb` files, listed in `debs/index.tsv` |
+| `config-*.tar.gz` | config files of removed or purged packages |
+| `status` | `running`, `completed`, `failed`, `interrupted`, `reverted` or `partially-reverted` |
+| `started`, `finished`, `reverted`, `kernel` | timestamps and the kernel at start |
+| `update.log`, `revert.log` | full output of the update and of any revert |
+
+Older versions of the script used `/var/lib/update-system`. Those records are
+moved to the new folder on the next update or revert, and `--list` and
+`--show` read them where they are until then.
+
+To keep the records somewhere else, e.g. for testing, set
+`DEBIAN_UPDATE_STATE_DIR` (the older `UPDATE_SYSTEM_STATE_DIR` also works):
+
+```sh
+sudo DEBIAN_UPDATE_STATE_DIR=/tmp/update-test ./debian_update_system.sh
+```
