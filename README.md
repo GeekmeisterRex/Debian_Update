@@ -13,8 +13,8 @@ afterwards.
   work without sudo.
 - Free disk space for the backups: a few hundred MB per run is typical
   (177 packages took about 250 MB in testing).
-- `dpkg-repack` is installed automatically on the first run (unless you use
-  `--no-backup`).
+- `dpkg-repack`, which the script installs automatically on the first run
+  (not needed with `--no-backup`).
 
 ## Usage
 
@@ -33,21 +33,32 @@ sudo ./debian_update_system.sh --expunge-backups    # delete the backups of all 
 
 Short forms: `-r` (`--reboot`), `-y` (`--yes`), `-l` (`--list`), `-h`
 (`--help`). Options can be combined in any order, and a run ID (as shown by
-`--list`, e.g. `20261028-203803`) can come before or after them.
+`--list`, e.g. `20261028-203803`) can come before or after them. Anything that
+isn't in that form is rejected as a run ID.
+
+`--purge-configs` and `--no-backup` only work with an update, and `--reboot`
+with an update or a revert; the script refuses other combinations.
 
 `--yes` answers every confirmation prompt: package repair and backup problems
-during an update, the revert's "Proceed?", and `--expunge-backups`' "Delete
-them?". Without `--yes`, a prompt that gets no answer (e.g. under cron) counts as
-"no", so nothing risky happens unattended. Example root crontab entry for a
-weekly unattended update, with the script copied to `/usr/local/sbin`:
+during an update, the revert's "Proceed?", and the "Delete them?" of
+`--expunge-backups`. Without `--yes`, a prompt that gets no answer (e.g. under
+cron) counts as "no", so nothing risky happens unattended. Example root
+crontab entry for a weekly unattended update, with the script copied to
+`/usr/local/sbin`:
 
 ```cron
 0 4 * * 0  /usr/local/sbin/debian_update_system.sh --yes --reboot
 ```
 
+`--list` prints one line per run: its ID, status, how many packages it
+changed, newly installed and removed, and whether its backups are `kept`,
+`deleted` (pruned or expunged) or `none` (made with `--no-backup`). `--show`
+lists every package change of one run, labelled upgraded, downgraded,
+installed or removed, plus any Snap and Flatpak changes.
+
 ## What an update does
 
-1. Installs `dpkg-repack` if it is missing.
+1. Installs `dpkg-repack` if it is missing (skipped with `--no-backup`).
 2. If an earlier install left packages broken, shows what repairing them would
    change and asks first. Declining stops with nothing changed.
 3. Records the installed packages, then repairs (if agreed), refreshes the
@@ -71,11 +82,12 @@ backups, the script asks before upgrading without them.
 
 `--no-backup` skips all backups: no packages are saved, no config files are
 archived, there is no free-space check, and `dpkg-repack` isn't installed. The
-update is faster and needs no extra disk space, but the packages it upgrades
+update is faster (in testing, 185 upgrades took about 50 seconds instead of
+about 10 minutes) and needs no extra disk space, but the packages it upgrades
 or removes can't be put back with `--revert`. The run is still recorded, so
-`--list` and `--show` work for it, and `--list` shows its backups as `none`.
-Because runs must be reverted newest first, older runs can't be reverted
-either once a `--no-backup` run has changed packages.
+`--list` and `--show` work for it. Because runs must be reverted newest first,
+older runs can't be reverted either once a `--no-backup` run has changed
+packages.
 
 ## Reverting
 
@@ -87,8 +99,9 @@ version (from apt's cache, the archive, or rebuilt with `dpkg-repack`).
 - A revert is all or nothing: it checks that every backup exists and simulates
   the whole change with apt first, and changes nothing if either fails.
 - Runs must be reverted newest first.
-- The running kernel is never removed; the script prints how to remove it
-  after a reboot.
+- The running kernel's packages (`linux-image-<version>`,
+  `linux-modules-<version>`, ... for the version in `uname -r`) are never
+  removed; the script prints how to remove them after a reboot.
 - Manual/automatic install marks are restored.
 - If a revert fails partway, the run is marked `partially-reverted` and
   `--revert` can be run again.
@@ -98,9 +111,9 @@ version (from apt's cache, the archive, or rebuilt with `dpkg-repack`).
   back to a revision still on disk, and a Flatpak commit only while its remote
   still offers it.
 
-Backups (saved packages and config archives) are kept for the last 5 runs.
-Older runs keep their records, so `--list` and `--show` still work, but they
-can no longer be reverted.
+Backups (saved packages and config archives) are kept for the last 5 runs
+that have them. Older runs keep their records, so `--list` and `--show` still
+work, but they can no longer be reverted.
 
 ## Deleting backups
 
@@ -108,17 +121,16 @@ can no longer be reverted.
 and config archives of every recorded run, to free disk space. It shows how
 many runs have backups and how much space they take, and asks before deleting
 (`--yes` skips the question). The run records stay, so `--list` and `--show`
-still work and `--list` shows their backups as `deleted`, but none of those
-runs can be reverted afterwards. It can't run while an update or revert is
-running.
+still work, but none of those runs can be reverted afterwards.
 
 ## Safety
 
-- Only one update, revert or backup deletion can run at a time, and apt waits up to 5 minutes
-  for another apt (such as unattended-upgrades) to finish.
-- Hang-ups (e.g. a dropped SSH connection) are ignored once an update or
-  revert has started, so apt is never cut off halfway. Output keeps going to
-  the run's log.
+- Only one update, revert or `--expunge-backups` can run at a time, and apt
+  waits up to 5 minutes for another apt (such as unattended-upgrades) to
+  finish.
+- Hang-ups (e.g. a dropped SSH connection) are ignored once an update, revert
+  or `--expunge-backups` has started, so apt is never cut off halfway. Output
+  keeps going to the run's log.
 - An update stopped with Ctrl+C or an error is recorded as `failed` and can be
   reverted. One killed outright (kill -9, power cut) stays `running`;
   `--revert` records what it changed (as `interrupted`) and undoes it.
@@ -144,10 +156,13 @@ start in the same second). Each folder holds:
 | `started`, `finished`, `reverted`, `kernel` | timestamps and the kernel at start |
 | `update.log`, `revert.log` | full output of the update and of any revert |
 
+`/var/lib/debian-update-system/lock` holds the PID of the update, revert or
+`--expunge-backups` that is running, if any.
+
 Older versions of the script used `/var/lib/update-system`. Those records are
 moved to the new folder the next time the script runs as root (update, revert
-or `--expunge-backups`), and `--list` and
-`--show` read them where they are until then.
+or `--expunge-backups`), and `--list` and `--show` read them where they are
+until then.
 
 To keep the records somewhere else, e.g. for testing, set
 `DEBIAN_UPDATE_STATE_DIR` (the older `UPDATE_SYSTEM_STATE_DIR` also works):

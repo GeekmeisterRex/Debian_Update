@@ -21,19 +21,24 @@
 # Short forms: -r (--reboot), -y (--yes), -l (--list), -h (--help). Options
 # can be combined in any order, and the run ID can come before or after them
 # (e.g. "--revert --yes 20261028-203803"). Run IDs are shown by --list.
-# --purge-configs and --no-backup only apply to an update.
+# --purge-configs and --no-backup only apply to an update, and --reboot to an
+# update or a revert.
 #
 # --yes answers yes to every confirmation prompt: the package-repair prompt and
 # the backup-problem prompt of an update, the "Proceed?" prompt of --revert,
 # and the "Delete them?" prompt of --expunge-backups. Use it for unattended
 # runs (e.g. cron); without it, a prompt that gets no answer counts as "no".
 # --list and --show only read the run records, so they don't need sudo.
+# --list shows each run's status, how many packages it changed, installed and
+# removed, and whether its backups are kept, deleted (pruned or expunged) or
+# none (made with --no-backup). --show lists one run's package changes.
 #
 # --no-backup skips all backups during an update: no packages are saved, no
 # config files are archived, there is no free-space check, and dpkg-repack is
 # not installed. The update is faster and uses no extra disk space, but the
-# packages it upgrades or removes can't be put back with --revert. The run is still recorded,
-# so --list and --show work for it (--list shows its backups as "none").
+# packages it upgrades or removes can't be put back with --revert. The run is
+# still recorded, so --list and --show work for it (--list shows its backups
+# as "none").
 # Because runs must be reverted newest first, older runs can't be reverted
 # either once a --no-backup run has changed packages.
 #
@@ -44,7 +49,8 @@
 # can't run while an update or revert is running.
 #
 # What an update does, in order:
-#   1. Install dpkg-repack if it is missing (it is used for the backups).
+#   1. Install dpkg-repack if it is missing (it is used for the backups; not
+#      with --no-backup).
 #   2. If an earlier install was interrupted and left packages broken, show
 #      what repairing them would change and ask before doing it. Declining
 #      stops the script with nothing changed.
@@ -65,13 +71,13 @@
 #
 # Only one copy of the script can update, revert or expunge backups at a
 # time. apt commands wait up to 5 minutes for another apt (e.g.
-# unattended-upgrades) to finish.
-# Hang-ups (e.g. a dropped SSH connection) are ignored once an update or
-# revert has started, so apt is never cut off halfway; the output still goes
-# to the run's log. An update stopped with Ctrl+C or an error is still
-# recorded (as "failed") and can be reverted. One that was killed outright
-# (kill -9, a power cut) stays "running"; --revert then records what it
-# changed (status "interrupted") and undoes it.
+# unattended-upgrades) to finish. Hang-ups (e.g. a dropped SSH connection)
+# are ignored once an update, revert or --expunge-backups has started, so apt
+# is never cut off halfway; the output still goes to the run's log. An update
+# stopped with Ctrl+C or an error is still recorded (as "failed") and can be
+# reverted. One that was killed outright (kill -9, a power cut) stays
+# "running"; --revert then records what it changed (status "interrupted") and
+# undoes it.
 #
 # How reverting works: Debian repositories only carry the newest version of
 # each package, so old versions can't be downloaded later. Before each apt
@@ -82,8 +88,10 @@
 #
 # A revert is all or nothing: it first checks that every package has a backup
 # and simulates the whole change with apt, and changes nothing if either
-# fails. Runs must be reverted newest first. The running kernel is never
-# removed (the script prints how to remove it after a reboot), and manual/
+# fails. Runs must be reverted newest first. The running kernel's packages
+# (linux-image-<version>, linux-modules-<version>, ... for the version in
+# "uname -r") are never removed (the script prints how to remove them after
+# a reboot), and manual/
 # automatic install marks are put back as they were. If a revert fails
 # partway, the run is marked partially-reverted and --revert can be run
 # again. Snap and Flatpak are rolled back on a best-effort basis: a snap can
@@ -94,7 +102,8 @@
 # Runs are recorded in /var/lib/debian-update-system; package backups are
 # kept for the last 5 runs (see KEEP_BACKUPS). Records made by older versions
 # of this script in /var/lib/update-system are moved there the next time the
-# script runs as root (update, revert or --expunge-backups); until then, --list and --show read them where they are.
+# script runs as root (update, revert or --expunge-backups); until then,
+# --list and --show read them where they are.
 # DEBIAN_UPDATE_STATE_DIR (or the older UPDATE_SYSTEM_STATE_DIR) can point
 # the records somewhere else, e.g. for testing.
 #
@@ -128,7 +137,8 @@ set -euo pipefail
 # DEBIAN_UPDATE_STATE_DIR can point the run records somewhere else (handy for
 # testing); UPDATE_SYSTEM_STATE_DIR, its name in older versions, still works.
 # Only the newest KEEP_BACKUPS runs keep their backups (debs/ and config
-# archives), since saved packages can take hundreds of MB; older runs keep their records only.
+# archives), since saved packages can take hundreds of MB; older runs keep
+# their records only.
 DEFAULT_STATE_DIR=/var/lib/debian-update-system
 OLD_STATE_DIR=/var/lib/update-system
 STATE_DIR=${DEBIAN_UPDATE_STATE_DIR:-${UPDATE_SYSTEM_STATE_DIR:-$DEFAULT_STATE_DIR}}
@@ -189,6 +199,10 @@ if $NO_BACKUP && [[ $MODE != update ]]; then
     echo "--no-backup only applies to an update." >&2
     exit 1
 fi
+if $AUTO_REBOOT && [[ $MODE != update && $MODE != revert ]]; then
+    echo "--reboot only applies to an update or a revert." >&2
+    exit 1
+fi
 
 # --- Pre-flight checks -------------------------------------------------------
 
@@ -205,8 +219,8 @@ fi
 
 # Run records made by older versions of this script, which kept them in
 # /var/lib/update-system. An update, revert or --expunge-backups (as root)
-# moves them to the
-# current place; until then, --list and --show read them where they are.
+# moves them to the current place; until then, --list and --show read them
+# where they are.
 if [[ $STATE_DIR == "$DEFAULT_STATE_DIR" && -d $OLD_STATE_DIR && ! -e $STATE_DIR ]]; then
     if [[ $MODE == update || $MODE == revert || $MODE == expunge ]]; then
         mv -- "$OLD_STATE_DIR" "$STATE_DIR"
@@ -260,7 +274,7 @@ die() {
 # y/yes counts as no, including no answer at all (e.g. when run from cron or a
 # pipe without --yes), so nothing changes unless someone agreed to it.
 # Used before package repair and when backups fail or won't fit (run_update),
-# and before a revert (revert_run).
+# before a revert (revert_run) and before deleting backups (expunge_backups).
 # bash only shows the prompt text when input comes from a terminal.
 confirm() {
     local ans
@@ -301,7 +315,9 @@ diff_states() {
 # installed. Recorded so a revert can switch each snap back with "snap revert".
 snap_revisions() {
     if command -v snap >/dev/null 2>&1; then
-        snap list 2>/dev/null | awk 'NR > 1 { print $1 "\t" $3 }' | LC_ALL=C sort
+        # snapd may be installed but not running (e.g. in a container);
+        # then there is simply nothing to record.
+        { snap list 2>/dev/null || true; } | awk 'NR > 1 { print $1 "\t" $3 }' | LC_ALL=C sort
     fi
 }
 
@@ -310,7 +326,7 @@ snap_revisions() {
 # left alone. A revert asks Flatpak to go back to the recorded commit.
 flatpak_commits() {
     if command -v flatpak >/dev/null 2>&1; then
-        flatpak list --system --columns=ref,active 2>/dev/null |
+        { flatpak list --system --columns=ref,active 2>/dev/null || true; } |
             awk 'NF >= 2 { print $1 "\t" $2 }' | LC_ALL=C sort
     fi
 }
@@ -911,7 +927,7 @@ expunge_backups() {
 # restore manual/auto marks, roll back Snap and Flatpak, and finally check
 # that every package is back to its version from before the run.
 revert_run() {
-    local dir id kind key old new cur file name rev commit running_pkg
+    local dir id kind key old new cur file name rev commit running_kernel
     local debs=() removes=() restored=() missing=() plan=() kept=() manual=() auto=() wrong=() downgraded=()
     local -A current
     resolve_run revertable
@@ -953,9 +969,13 @@ revert_run() {
     while IFS=$'\t' read -r key cur; do
         current[$key]=$cur
     done < <(installed_packages)
-    # Debian and Raspberry Pi OS name each kernel's package after its release
-    # string, e.g. linux-image-6.18.50+rpt-rpi-v8 for "uname -r" 6.18.50+rpt-rpi-v8.
-    running_pkg="linux-image-$(uname -r):$NATIVE_ARCH"
+    # Debian, Ubuntu and Raspberry Pi OS name each kernel's packages after its
+    # release string, e.g. linux-image-6.18.50+rpt-rpi-v8 for "uname -r"
+    # 6.18.50+rpt-rpi-v8. Ubuntu splits a kernel into several such packages
+    # (linux-image-, linux-modules-, linux-modules-extra-...), and removing
+    # any of them would take the running kernel's modules (or the kernel
+    # itself, through dependencies) away, so all of them are kept.
+    running_kernel=$(uname -r)
 
     while IFS=$'\t' read -r kind key old new; do
         cur=${current[$key]:-}
@@ -966,7 +986,7 @@ revert_run() {
             # kernel is reported with the command to remove it after a reboot.
             if [[ -z $cur ]]; then
                 continue
-            elif [[ $key == "$running_pkg" ]]; then
+            elif [[ ${key%:*} == linux-*-"$running_kernel" ]]; then
                 kept+=("$key")
             else
                 removes+=("$(apt_name "$key")-")
@@ -1011,9 +1031,9 @@ revert_run() {
     else
         echo "  All packages are already at their versions from before the run."
     fi
-    for key in "${kept[@]}"; do
-        warn "keeping ${key%:*}: it is the kernel you are running. After rebooting, remove it with: sudo apt-get purge ${key%:*}"
-    done
+    if (( ${#kept[@]} > 0 )); then
+        warn "keeping $(printf '%s ' "${kept[@]%:*}")because they belong to the kernel you are running. After rebooting, remove them with: sudo apt-get purge ${kept[*]%:*}"
+    fi
 
     # Dry-run the whole revert first, so a dependency problem is caught before
     # anything is touched. On failure, show the end of apt's explanation.
@@ -1127,7 +1147,7 @@ revert_run() {
     else
         echo reverted > "$dir/status"
         if (( ${#kept[@]} > 0 )); then
-            echo "All package changes from run $RUN_ID are undone, except the running kernel (see above)."
+            echo "All package changes from run $RUN_ID are undone, except the running kernel's packages (see above)."
         else
             echo "All $(wc -l < "$dir/changes.tsv") package change(s) from run $RUN_ID are undone."
         fi
